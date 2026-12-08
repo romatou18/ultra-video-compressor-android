@@ -111,7 +111,7 @@ def cmd_new(a):
                 "quality_value": a.crf, "speed": a.speed, "max_height": a.max_height,
                 "deinterlace": not a.no_deinterlace, "audio_kbps": a.audio_kbps,
                 "measure_vmaf": not a.no_vmaf, "min_saving": a.min_saving, "retries": a.retries,
-                "parallel": a.parallel}
+                "parallel": a.parallel, "cpu_threads": a.threads}
     if a.crf is not None:
         settings["quality"] = "custom"
     job = core.Job.create(a.dir, infos, settings, name=a.name, staging_root=a.staging)
@@ -125,7 +125,7 @@ def cmd_new(a):
         print(f"start it with:  {os.path.basename(sys.argv[0])} run {job.id}")
 
 
-def run_job(job, workers=None):
+def run_job(job, workers=None, threads=None):
     """Encode with a live status line. With two files in flight the line shows
     both (A and B); per-file results print as they finish, named."""
     last = {"len": 0}
@@ -160,6 +160,8 @@ def run_job(job, workers=None):
             batch["workers"] = e.get("workers") or 1
             say(f"{e['todo']} file(s) to encode"
                 + (f", {batch['workers']} at a time" if batch["workers"] > 1 else "")
+                + (f" on {e['threads']} of {core.cpulimit.total()} CPU threads"
+                   if e.get("threads") else "")
                 + ". Ctrl-C stops (resume with `run` again)"
                 + ("; Ctrl-Z pauses." if os.name != "nt" else "."), True)
         elif t == "item_start":
@@ -199,7 +201,7 @@ def run_job(job, workers=None):
 
     if job.busy_elsewhere():
         raise SystemExit(f"this batch is already running (process {job.lock_holder()})")
-    runner = core.Runner(job, on_event, workers=workers)
+    runner = core.Runner(job, on_event, workers=workers, threads=threads)
     failure = []
 
     def work():
@@ -233,7 +235,7 @@ def run_job(job, workers=None):
 
 def cmd_run(a):
     need_ffmpeg()
-    run_job(core.Job.find(a.job), a.parallel or None)
+    run_job(core.Job.find(a.job), a.parallel or None, a.threads)
 
 
 def cmd_list(a):
@@ -349,6 +351,11 @@ def cmd_forget(a):
             return
     j.delete()
     print(f"forgot {j.id}")
+    src = os.path.abspath(j.data["source_root"])
+    if os.path.isfile(os.path.join(src, ".phonesync.json")) and not any(
+            os.path.abspath(o.data["source_root"]) == src for o in core.Job.list_all()):
+        print(f"its local copy of a phone folder is kept: {src}\n"
+              f"  delete it with: phonesync.py copies --delete \"{src}\"")
 
 
 def main():
@@ -392,6 +399,10 @@ def main():
     s.add_argument("--parallel", type=int, choices=range(0, core.MAX_PARALLEL + 1), default=0,
                    metavar="N", help="files encoded at once, 1-%d; 0 = automatic "
                    "(%s)" % (core.MAX_PARALLEL, ", ".join(f"{b} {n}" for b, n in core.AUTO_PARALLEL.items())))
+    s.add_argument("--threads", type=int, default=0, metavar="N",
+                   help="logical CPUs the encoding may use in total, at low priority; "
+                        "0 = all but two (%d of %d here)" % (core.cpulimit.default(),
+                                                             core.cpulimit.total()))
     s.set_defaults(fn=cmd_new)
 
     for name, fn, hlp in (("run", cmd_run, "encode (resumes where it stopped)"),
@@ -405,6 +416,8 @@ def main():
             s.add_argument("--parallel", type=int, choices=range(0, core.MAX_PARALLEL + 1),
                            default=0, metavar="N",
                            help="files at once for this run (default: the batch's setting)")
+            s.add_argument("--threads", type=int, default=None, metavar="N",
+                           help="CPU threads for this run (default: the batch's setting)")
         s.set_defaults(fn=fn)
 
     s = sub.add_parser("list", help="list batches")

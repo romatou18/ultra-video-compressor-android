@@ -27,6 +27,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cpulimit
 import mp4meta
 import metaverify
 
@@ -42,7 +43,20 @@ class Encoder:
         self.fell_back = False      # set by encode() when it had to use the fallback
 
 
-VAAPI_DEVICE = "/dev/dri/renderD128"
+def intel_render_node():
+    """The Intel GPU's render node. With the NVIDIA driver loaded there are two
+    (renderD128/129 here), numbered in driver probe order -- and the NVIDIA card
+    already took card0 -- so find it by driver instead of assuming D128."""
+    nodes = sorted(n for n in os.listdir("/sys/class/drm") if n.startswith("renderD")) \
+        if os.path.isdir("/sys/class/drm") else []
+    for n in nodes:
+        drv = os.path.basename(os.path.realpath(f"/sys/class/drm/{n}/device/driver"))
+        if drv in ("i915", "xe"):
+            return f"/dev/dri/{n}"
+    return "/dev/dri/renderD128"
+
+
+VAAPI_DEVICE = intel_render_node()
 
 
 def display_transpose(probe):
@@ -83,6 +97,13 @@ QUALITY_DEFAULTS = {
     "hevc": {"cq": 28, "min_cq": 24, "max_cq": 32, "cq_step": 4},
     "av1":  {"cq": 46, "min_cq": 36, "max_cq": 54, "cq_step": 4},
 }
+# NVENC's -cq is a scale of its own. Matched to hevc_qsv at equal VMAF on the
+# phone, GoPro and Canon 1080p clips (README "Encoder selection"): NVENC cq = QSV
+# gq + 3.5 to 4, rounded toward quality. At equal VMAF its files were 4-5% bigger
+# on phone footage, 12% on GoPro, 34% on a near-static Canon scene -- in exchange
+# for ~3x the speed. Used when NVENC is the encoder and --cq/--min-cq/--max-cq are
+# not given.
+ENCODER_QUALITY = {"nvenc": {"cq": 31, "min_cq": 27, "max_cq": 35, "cq_step": 4}}
 SVT_PRESET = 8
 
 
@@ -93,8 +114,9 @@ def _ffmpeg_ok(args):
 
 
 def _smoke(codec, extra_in=(), extra_out=()):
-    """Actually encode one frame -- presence in -encoders proves nothing."""
-    return _ffmpeg_ok([*extra_in, "-f", "lavfi", "-i", "color=s=128x128:d=1",
+    """Actually encode one frame -- presence in -encoders proves nothing. 256x256:
+    hevc_nvenc refuses 128x128 ("Frame dimensions are less than the minimum")."""
+    return _ffmpeg_ok([*extra_in, "-f", "lavfi", "-i", "color=s=256x256:d=1",
                        "-c:v", codec, *extra_out, "-f", "null", "-"])
 
 
@@ -138,12 +160,24 @@ def build_encoder(name, cq, ten_bit, svt_preset=SVT_PRESET, gpu=None):
         pix = "p010le" if ten_bit else "yuv420p"
         out = ["-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "hq",
                "-rc", "vbr", "-cq", str(cq), "-b:v", "0", "-bf", "3",
-               "-spatial_aq", "1", "-temporal_aq", "1", "-pix_fmt", pix]
-        if ten_bit:
-            out += ["-profile:v", "main10"]
+               "-spatial_aq", "1", "-temporal_aq", "1"]
+        prof = ["-profile:v", "main10"] if ten_bit else []
         # Decode on the GPU but hand frames back in system memory so ffmpeg's
-        # autorotate filter can bake in the display matrix.
-        return Encoder("nvenc", "NVIDIA NVENC (hevc_nvenc)", ["-hwaccel", "cuda"], out)
+        # autorotate filter can bake in the display matrix. A codec NVDEC lacks is
+        # decoded in software by ffmpeg itself.
+        copy = Encoder("nvenc", "NVIDIA NVENC (hevc_nvenc), CUDA decode", ["-hwaccel", "cuda"],
+                       out + ["-pix_fmt", pix] + prof)
+        if gpu != "":
+            return copy
+        # Upright source: NVDEC -> NVENC without leaving video memory. Same wall time
+        # (NVENC sets the pace), 2.6x less CPU on 1080p, 2.6x on 4K 10-bit (measured).
+        # Only when upright: this ffmpeg has no CUDA filters to rotate with, and on
+        # CUDA frames autorotate is skipped SILENTLY and the rotation tag dropped
+        # (measured). Full range survives (yuvj420p/pc in, pc out, same levels as the
+        # copy-back and QSV paths); 10-bit stays P010.
+        return Encoder("nvenc", "NVIDIA NVENC (hevc_nvenc), decode + encode on the GPU",
+                       ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"], out + prof,
+                       fallback=copy)
 
     if name == "qsv":
         # global_quality is QSV's own scale, NOT x265 CRF, and lower means better.
@@ -211,13 +245,25 @@ def detect_encoder(preferred, cq, codec="hevc"):
             raise SystemExit(f"encoder {preferred!r} requested but not usable on this machine")
         return preferred
 
-    for cand in ("nvenc", "qsv", "vaapi"):
+    # QSV before NVENC: at equal VMAF NVENC's files were 4-34% bigger (most on calm
+    # footage), and this tool exists to reclaim space. NVENC is ~3x faster: ask for
+    # it with --encoder nvenc.
+    for cand in ("qsv", "nvenc", "vaapi"):
         if _probe(cand):
             return cand
     return "cpu"
 
 
+_probe_results = {}
+
+
 def _probe(name):
+    if name not in _probe_results:
+        _probe_results[name] = _probe_uncached(name)
+    return _probe_results[name]
+
+
+def _probe_uncached(name):
     if name == "nvenc":
         # Without a loaded proprietary driver there is no /dev/nvidia*, and the
         # CUDA context creation that NVENC needs cannot succeed.
@@ -225,11 +271,11 @@ def _probe(name):
             return False
         return _smoke("hevc_nvenc")
     if name == "qsv":
-        return os.path.exists("/dev/dri/renderD128") and _smoke("hevc_qsv")
+        return os.path.exists(VAAPI_DEVICE) and _smoke("hevc_qsv")
     if name == "vaapi":
-        return os.path.exists("/dev/dri/renderD128") and _smoke(
+        return os.path.exists(VAAPI_DEVICE) and _smoke(
             "hevc_vaapi",
-            extra_in=["-vaapi_device", "/dev/dri/renderD128"],
+            extra_in=["-vaapi_device", VAAPI_DEVICE],
             extra_out=["-vf", "format=nv12,hwupload"],
         )
     return True
@@ -449,7 +495,7 @@ def measure_vmaf(ref, dst, args):
     lav = (f"[0:v]{lav_extra}setpts=N/FRAME_RATE/TB[d];"
            f"[1:v]{lav_extra}setpts=N/FRAME_RATE/TB[r];"
            f"[d][r]libvmaf=model=path={args.vmaf_model}"
-           f":n_threads={os.cpu_count() or 4}:n_subsample={args.vmaf_subsample}")
+           f":n_threads={cpulimit.usable()}:n_subsample={args.vmaf_subsample}")
     # -loglevel info is load-bearing: libvmaf logs the score at INFO, so
     # -loglevel error swallows it *and still exits 0*, which reads as "no score"
     # rather than as a failure.
@@ -1105,8 +1151,9 @@ def main():
                         "recent player")
     g.add_argument("--encoder", default="auto",
                    choices=["auto", "nvenc", "qsv", "vaapi", "cpu"],
-                   help="HEVC only: auto probes nvenc -> qsv -> vaapi -> cpu, proving each "
-                        "by actually encoding a frame")
+                   help="HEVC only: auto probes qsv -> nvenc -> vaapi -> cpu, proving each "
+                        "by actually encoding a frame. nvenc is ~3x faster than qsv but "
+                        "its files are 4-34%% bigger at equal VMAF")
     g.add_argument("--svt-preset", type=int, default=SVT_PRESET,
                    help="AV1 only: SVT-AV1 speed preset, 0 (slowest) to 13; lower is "
                         "slightly smaller and much slower")
@@ -1125,9 +1172,20 @@ def main():
                    help="report what would happen and write absolutely nothing")
     g.add_argument("--allow-metadata-loss", action="store_true",
                    help="commit even when verification reports lost tags")
+    g.add_argument("--threads", type=int, default=0, metavar="N",
+                   help="logical CPUs every ffmpeg may use in total, at low priority, so "
+                        "the desktop stays responsive; 0 = all but two (%d of %d here)"
+                        % (cpulimit.default(), cpulimit.total()))
 
     args = p.parse_args()
-    for k, v in QUALITY_DEFAULTS[args.codec].items():
+    # Every ffmpeg started from now on inherits this (affinity + nice are per thread).
+    args.threads = cpulimit.resolve(args.threads)
+    cpulimit.limit_current_thread(args.threads)
+    defaults = dict(QUALITY_DEFAULTS[args.codec])
+    if args.codec == "hevc" and args.encoder in ("auto", "nvenc") and not args.review \
+            and detect_encoder(args.encoder, None, "hevc") == "nvenc":
+        defaults.update(ENCODER_QUALITY["nvenc"])
+    for k, v in defaults.items():
         if getattr(args, k) is None:
             setattr(args, k, v)
 
@@ -1167,9 +1225,9 @@ def main():
     args.vmaf_on = vmaf_available(args)
     enc_name = detect_encoder(args.encoder, args.cq, args.codec)
     head = build_encoder(enc_name, args.cq, False, args.svt_preset, gpu="")
-    print(f" Encoder: {head.label}" + (" (CPU decode as fallback)" if head.fallback else ""))
-    if args.codec == "hevc" and enc_name != "nvenc" and args.encoder == "auto":
-        print(" (NVENC unavailable -- see README for the Secure Boot / MOK step)")
+    print(f" Encoder: {head.label}")
+    if head.fallback:
+        print(f"          (rotated files, or if that fails: {head.fallback.label})")
     print(f" Library: {args.root}")
     mode = ("IN-PLACE (originals replaced)" if args.in_place
             else f"copy to {args.out_dir}" if args.out_dir

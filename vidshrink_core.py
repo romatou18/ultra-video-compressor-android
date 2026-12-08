@@ -74,7 +74,13 @@ def tool(name):
     return shutil.which(name) or name
 
 
+import cpulimit  # noqa: E402 -- CPU budget shared with recompress/gif2video
+
 _tls = threading.local()      # .runner is set on a Runner's worker threads
+
+
+def _tls_limited():
+    return getattr(_tls, "limited", False)
 
 
 def run(cmd, timeout=None):
@@ -516,13 +522,29 @@ ENCODERS = {   # (codec, backend) -> ffmpeg encoder
 }
 BACKEND_LABELS = {"cpu": "Software", "nvenc": "NVIDIA NVENC", "qsv": "Intel QuickSync",
                   "vaapi": "VA-API"}
-VAAPI_DEVICE = "/dev/dri/renderD128"
+def intel_render_node():
+    """The Intel GPU's render node. With the NVIDIA driver loaded there are two
+    (renderD128/129 here), numbered in driver probe order, so find it by driver
+    instead of assuming D128."""
+    root = "/sys/class/drm"
+    nodes = sorted(n for n in os.listdir(root) if n.startswith("renderD")) \
+        if os.path.isdir(root) else []
+    for n in nodes:
+        drv = os.path.basename(os.path.realpath(f"{root}/{n}/device/driver"))
+        if drv in ("i915", "xe"):
+            return f"/dev/dri/{n}"
+    return "/dev/dri/renderD128"
+
+
+VAAPI_DEVICE = intel_render_node()
+HWACCEL = {"qsv": "qsv", "vaapi": "vaapi", "nvenc": "cuda"}   # backend -> -hwaccel
 
 # Quality number per (codec, backend): each encoder's OWN scale, lower = better.
 # x265 22/25/28 is the anchor; libsvtav1 (preset 8, tune VQ), libvpx-vp9 and
 # hevc_qsv were matched to it at equal VMAF on Canon 6D MOV and AVCHD camcorder
 # footage, and SVT-AV1 also on phone, GoPro and Canon 1080p clips (see
-# VIDSHRINK_NOTES.md). nvenc/vaapi and av1/vp9 on qsv are educated guesses.
+# VIDSHRINK_NOTES.md). hevc_nvenc: QSV + 3.5, the offset measured at equal VMAF on
+# phone, GoPro and Canon 1080p clips. vaapi and av1/vp9 on qsv are educated guesses.
 QUALITY = {
     ("hevc", "cpu"):   {"high": 22, "balanced": 25, "small": 28},
     ("av1", "cpu"):    {"high": 31, "balanced": 37, "small": 43},
@@ -530,7 +552,7 @@ QUALITY = {
     ("hevc", "qsv"):   {"high": 21, "balanced": 24, "small": 27},
     ("av1", "qsv"):    {"high": 21, "balanced": 24, "small": 27},
     ("vp9", "qsv"):    {"high": 21, "balanced": 24, "small": 27},
-    ("hevc", "nvenc"): {"high": 23, "balanced": 26, "small": 29},
+    ("hevc", "nvenc"): {"high": 24, "balanced": 27, "small": 30},
     ("av1", "nvenc"):  {"high": 26, "balanced": 30, "small": 34},
     ("hevc", "vaapi"): {"high": 22, "balanced": 25, "small": 28},
     ("av1", "vaapi"):  {"high": 26, "balanced": 30, "small": 34},
@@ -635,7 +657,7 @@ def gpu_filters(info, settings, backend):
     interlaced sources: bwdif is what the VMAF reference applies, and the GPU
     deinterlacers differ from it.
     """
-    if IS_WINDOWS or backend not in ("qsv", "vaapi"):
+    if IS_WINDOWS or backend not in ("qsv", "vaapi", "nvenc"):
         return None
     orient = info.get("orient")            # absent in batches analysed before this
     if info.get("vcodec") not in HW_DECODE or orient is None:
@@ -651,6 +673,13 @@ def gpu_filters(info, settings, backend):
         if orient in ("clock", "cclock"):
             return None                    # keep the CPU path's exact sizing
         opts += [f"w={int(round(w * max_h / h / 2)) * 2}", f"h={max_h}"]
+    if backend == "nvenc":
+        # No CUDA filters in this ffmpeg: only a file needing none -- upright, limited
+        # range, no downscale -- stays in video memory (NVDEC -> NVENC, 2.6x less CPU
+        # than decoding on the CPU, same speed). The rest decode on the GPU and come
+        # back to system memory for the CPU filters (hw_decode_args). On CUDA frames
+        # autorotate is skipped silently and the rotation tag dropped (measured).
+        return [] if not (orient or opts or info.get("full_range")) else None
     if info.get("full_range"):
         opts.append("out_range=limited")   # same policy as video_filters()
     if backend == "qsv":
@@ -663,16 +692,21 @@ def gpu_filters(info, settings, backend):
 
 
 def hw_decode_args(info, settings, codec, backend):
-    """Decode on the GPU for SVT-AV1: the frames come back to system memory (one
-    copy, since the encoder runs on the CPU) and the cores that would have decoded
-    them go to the encoder -- 5-7% faster on Canon 6D and phone H.264. Nothing
-    gained behind bwdif, so not for interlaced sources."""
-    if IS_WINDOWS or backend != "cpu" or codec != "av1":
+    """Decode on a GPU whose frames come back to system memory (one copy each).
+
+    SVT-AV1: the encoder runs on the CPU, and the cores that would have decoded go
+    to it -- 5-7% faster on Canon 6D and phone H.264. NVENC, for files the all-GPU
+    path cannot take (rotated, full range, downscaled): NVDEC decodes, the CPU
+    filters, NVENC encodes -- 2.4 s of CPU instead of 5.5 s on a 10 s 1080p clip at
+    the same speed. Nothing gained behind bwdif, so not for interlaced sources."""
+    if IS_WINDOWS or not ((backend == "cpu" and codec == "av1") or backend == "nvenc"):
         return []
     if info.get("vcodec") not in HW_DECODE:
         return []
     if info.get("interlaced") and settings.get("deinterlace", True):
         return []
+    if backend == "nvenc":
+        return ["-hwaccel", "cuda"]       # NVENC working implies the CUDA decoder does
     if "vaapi_ok" not in _probe_cache:   # one probe per run, not per encode
         _probe_cache["vaapi_ok"] = os.path.exists(VAAPI_DEVICE) and _smoke("hevc", "vaapi")
     if not _probe_cache["vaapi_ok"]:
@@ -696,7 +730,9 @@ def video_args(codec, backend, q, speed, ten_bit, ext):
     elif backend == "nvenc":
         # -b:v 0 is required with -cq, or a default bitrate cap silently applies.
         a = ["-c:v", enc, "-preset", SPEED["nvenc"][speed], "-tune", "hq", "-rc", "vbr",
-             "-cq", str(q), "-b:v", "0"]
+             "-cq", str(q), "-b:v", "0", "-spatial_aq", "1", "-temporal_aq", "1"]
+        if codec == "hevc":
+            a += ["-bf", "3"]
         if codec == "hevc" and ten_bit:
             a += ["-profile:v", "main10"]
     elif backend == "qsv":
@@ -799,9 +835,9 @@ def build_command(src, dst, info, settings, q=None, gpu=True):
     speed = settings.get("speed") or "balanced"
     chain = gpu_filters(info, settings, backend) if gpu else None
     if chain is not None:
-        pre = ["-noautorotate", "-hwaccel", backend,
+        pre = ["-noautorotate", "-hwaccel", HWACCEL[backend],
                *(["-hwaccel_device", VAAPI_DEVICE] if backend == "vaapi" else []),
-               "-hwaccel_output_format", backend]
+               "-hwaccel_output_format", HWACCEL[backend]]
         vf = chain
     else:
         pre = ["-vaapi_device", VAAPI_DEVICE] if backend == "vaapi" else []
@@ -876,7 +912,7 @@ def measure_vmaf(src, out, info, out_info, settings, window=15.0):
     chain = ",".join(ref + ["format=yuv420p"])
     lav = (f"[0:v]{sel}format=yuv420p,setpts=N/FRAME_RATE/TB[d];"
            f"[1:v]{chain},{sel}setpts=N/FRAME_RATE/TB[r];"
-           f"[d][r]libvmaf={vmaf_model_arg()}:n_threads={os.cpu_count() or 4}")
+           f"[d][r]libvmaf={vmaf_model_arg()}:n_threads={cpulimit.usable()}")
     r = run([tool("ffmpeg"), "-nostdin", "-loglevel", "info", "-i", out, "-i", src,
              "-lavfi", lav, "-f", "null", "-"])
     hits = re.findall(r"VMAF score: ([0-9.]+)", r.stderr)
@@ -969,6 +1005,9 @@ DEFAULT_SETTINGS = {
     "retries": 2,
     # Files encoded at once; 0 = automatic (parallel_for).
     "parallel": 0,
+    # Logical CPUs every encode, decode and VMAF may use, shared by the files
+    # encoded at once; 0 = all but two, so the desktop keeps a free core.
+    "cpu_threads": 0,
 }
 
 MAX_PARALLEL = 2
@@ -977,8 +1016,9 @@ MAX_PARALLEL = 2
 # throughput with two, 720p50 1.38x, 1080x2400 1.22x; x265 medium 640x480 1.59x.
 # The iGPU encoders gain only 1.12-1.18x from a second stream, but a whole batch
 # gains 1.4-1.5x: one file's VMAF and checks (CPU) overlap the next file's encode.
-# NVENC: untested here (no driver), so one at a time.
-AUTO_PARALLEL = {"cpu": 2, "qsv": 2, "vaapi": 2, "nvenc": 1}
+# NVENC (RTX A3000): 4 files 96 s one at a time, 65 s two at once (1.48x), the
+# same overlap effect.
+AUTO_PARALLEL = {"cpu": 2, "qsv": 2, "vaapi": 2, "nvenc": 2}
 
 
 def parallel_for(settings):
@@ -1269,10 +1309,12 @@ class Runner:
       paused, resumed, stopped, finished
     """
 
-    def __init__(self, job, on_event=None, workers=None):
+    def __init__(self, job, on_event=None, workers=None, threads=None):
         self.job = job
         self.on_event = on_event or (lambda e: None)
         self.workers = workers          # None: parallel_for(job.settings)
+        self.threads = cpulimit.resolve(threads if threads is not None
+                                        else job.settings.get("cpu_threads"))
         self._stop = threading.Event()
         self._paused = threading.Event()
         self._wake = threading.Event()
@@ -1343,6 +1385,8 @@ class Runner:
     def _spawn(self, cmd, **kw):
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
                              errors="replace", creationflags=NO_WINDOW, **kw)
+        if not _tls_limited():
+            cpulimit.limit_process(p.pid, self.threads)    # Windows: no per-thread limit
         with self._plock:
             self._procs.add(p)
             if self._stop.is_set():
@@ -1392,12 +1436,14 @@ class Runner:
         self._total_dur = sum(it["info"].get("duration") or 0 for it in todo) or 1.0
         workers = max(1, min(self.workers or parallel_for(job.settings), len(todo) or 1))
         self.on_event({"type": "start", "todo": len(todo), "total_duration": self._total_dur,
-                       "workers": workers})
+                       "workers": workers, "threads": self.threads})
         queue = list(enumerate(todo, 1))
         qlock = threading.Lock()
 
         def worker(slot):
             _tls.runner = self
+            # Every ffmpeg this thread starts (encode, VMAF, checks) inherits it.
+            _tls.limited = cpulimit.limit_current_thread(self.threads)
             try:
                 while True:
                     while self._paused.is_set() and not self._stop.is_set():

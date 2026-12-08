@@ -285,8 +285,28 @@ written atomically (temp + rename), so an interrupted review never corrupts it.
 
 ## Encoder selection
 
-`auto` tries `nvenc` → `qsv` → `vaapi` → `cpu`, and each candidate is proven by
-actually encoding a frame — presence in `ffmpeg -encoders` proves nothing.
+`auto` tries `qsv` → `nvenc` → `vaapi` → `cpu`, and each candidate is proven by
+actually encoding a 256×256 frame. Being listed in `ffmpeg -encoders` proves
+nothing, and `hevc_nvenc` refuses frames below its minimum size, so a 128×128
+probe would report it missing.
+
+**QSV or NVENC?** Both were measured on the same 15 s phone, GoPro and Canon
+1080p clips, scored with VMAF against the source, on an RTX A3000 Laptop and the
+i7-11850H's UHD graphics:
+
+| clip | NVENC cq matching QSV q24 | NVENC file vs QSV at equal VMAF |
+|---|---|---|
+| phone 2400×1080 H.264, lots of motion | ≈ 27 | +4–5% |
+| GoPro 720p (matched at q28) | ≈ 31.6 | +12% |
+| Canon 1080p, near-static | ≈ 31.9 | +34% |
+
+- NVENC's `-cq` runs 3.5–4 above QSV's `global_quality` on every clip, but it
+  spends noticeably more bits on calm footage. In return it encodes about **3×
+  faster** (a 10 s 1080p clip: 1.7 s against 5.5 s).
+- `auto` picks QSV because this tool exists to reclaim space. Ask for NVENC
+  with `--encoder nvenc`. Its defaults are cq 31, searching 27–35, which is
+  QSV's 28 / 24–32 shifted by the measured offset and rounded toward quality.
+- Preset `p7` gave the same size and +0.1 VMAF for 1.5× the time of `p5`.
 
 NVENC quality flags worth knowing:
 
@@ -295,10 +315,16 @@ NVENC quality flags worth knowing:
   had this bug.
 - `-preset p5` — NVENC presets are `p1`(fast)…`p7`(slow); the old script's
   `-preset slow` is a deprecated alias.
-- Decode uses `-hwaccel cuda` *without* `-hwaccel_output_format cuda`, so frames
-  return to system memory and ffmpeg's autorotate can bake in the display
-  matrix. A full-GPU pipeline would need `transpose_npp`, absent from Fedora's
-  ffmpeg build.
+- **Upright files stay on the GPU** (`-hwaccel cuda -hwaccel_output_format cuda`):
+  NVDEC decodes and NVENC encodes, and frames never leave video memory. Wall
+  time is the same, with 2.6× less CPU (10 s 1080p: 0.9 s of CPU instead of
+  2.4 s; 4K 10-bit: 1.5 s instead of 4.1 s). Full range is kept, with the same
+  levels as the QSV path, and 10-bit stays P010.
+- **Rotated files** decode with `-hwaccel cuda` and come back to system memory,
+  where autorotate bakes in the rotation. On CUDA frames ffmpeg skips
+  autorotate silently and drops the rotation tag (measured). This ffmpeg build
+  has no CUDA filters (`scale_cuda`, `transpose_npp`) to rotate on the GPU.
+  If the all-GPU path ever fails, the file is retried this way.
 
 `+faststart` is deliberately not used: it moves `moov` ahead of `mdat`, and a
 later remux would drop the grafted atoms again. For an on-disk archive it buys
@@ -356,6 +382,27 @@ is 1), so the i7-11850H runs at its 2.5 GHz base clock instead of up to 4.8 GHz.
 SVT-AV1 and VMAF are both CPU-bound, so that setting matters more than anything
 above.
 
+### Keeping the machine usable: `--threads`
+
+Every tool (`recompress.py`, `gif2video.py`, `vidshrink`) runs its ffmpeg
+processes on **all logical CPUs but two**, at nice 10, unless told otherwise.
+
+- **What gets freed.** Both hyper-threads of one physical core are left free
+  (CPUs 7 and 15 here), not two siblings of cores the encoder keeps saturated.
+- **How.** The thread that starts ffmpeg is limited, and Linux passes CPU
+  affinity and nice down to every child process it starts. That covers
+  encoder, decoder and VMAF threads alike, whatever thread counts SVT-AV1 or
+  x265 choose for themselves. VMAF's `n_threads` follows the limit. On
+  Windows each child process is limited through psutil.
+- **Choosing.** `--threads N` sets the total; in the vidshrink wizard it's
+  **CPU threads** on the Format page.
+
+The 2026-12-08 freeze was memory, not CPU. At the moment of the freeze, two
+ffmpeg (5.9 GB together), Firefox (6.2 GB) and a JVM (4 GB) filled the 31 GB,
+with no swap, until the kernel's OOM killer stopped one ffmpeg. Fewer threads
+also means less memory, because encoders allocate buffers per thread, but
+swap is what turns a freeze into a slowdown.
+
 ## AV1 with SVT-AV1
 
 ```bash
@@ -412,12 +459,9 @@ and `adb` only for `--push`.
 
 ## Enabling NVENC on this laptop
 
-NVENC needs the proprietary driver; `nouveau` provides no CUDA. Two blockers:
-
-1. The akmods build only covers kernel `7.1.13-200.fc44` — boot that kernel
-   (already the default entry).
-2. Secure Boot is on and the akmods signing key is not enrolled, so the module
-   would be rejected. Enroll it — no BIOS change, no SELinux change:
+Done on 2026-12-08: driver 620.73.04 (akmod, built for kernel 7.3.7), Secure
+Boot left on with the akmods key enrolled through MOK, and nouveau blacklisted.
+`nvidia-smi` shows the RTX A3000. For a future machine:
 
 ```bash
 sudo mokutil --import /etc/pki/akmods/certs/public_key.der   # set a one-time password
@@ -425,7 +469,13 @@ sudo reboot
 # blue MOK Manager screen -> Enroll MOK -> Continue -> Yes -> password -> Reboot
 ```
 
-Verify with `nvidia-smi`, then `--encoder nvenc` (or just `auto`).
+- **Check:** `nvidia-smi`, then `lsmod | grep nvidia`, then
+  `sudo mokutil --test-key /etc/pki/akmods/certs/public_key.der`.
+- **AV1:** the A3000 (Ampere) has no AV1 encoder. `av1_nvenc` is listed but
+  fails with "No capable devices found", so AV1 stays on SVT-AV1.
+- **Two GPUs, two render nodes.** With both drivers loaded there are
+  `renderD128` and `renderD129`, numbered in probe order. The tools find the
+  Intel one by its driver (i915/xe) instead of assuming `renderD128`.
 
 ## restore_dates.py — repairing what the old script destroyed
 
@@ -571,10 +621,15 @@ on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
 4. **Format**: H.265 / AV1 (SVT-AV1) / AV1 WebM / VP9 WebM; software or
    hardware encoder (only those that actually work on this machine are
    listed); quality High/Balanced/Small or a custom number; speed; optional
-   downscale; **files at once** (Automatic = 2, except 1 on NVENC).
+   downscale; **files at once** (Automatic = 2); **CPU threads**: how many
+   logical CPUs the whole batch may use (Automatic = all but two, 14 of 16
+   here), at low priority, so the computer stays usable during a long batch.
 5. **Encode**: progress per file and per batch, with ETA. Two files encode
-   at once by default: about 1.4-1.5x faster on a whole batch, on the CPU
-   and on the Intel GPU (numbers in VIDSHRINK_NOTES.md).
+   at once by default: about 1.4-1.5x faster on a whole batch, on the CPU,
+   the Intel GPU and NVENC (numbers in VIDSHRINK_NOTES.md).
+   - **Measure quality (VMAF)** can be switched on or off while the batch
+     runs. It applies from the next file to finish encoding. Off is faster
+     and lighter on memory, but those files show no score in Review.
    - **Pause** freezes every running ffmpeg instantly.
    - **Stop**, or closing the app, keeps every finished file; only the files
      in progress start over.
@@ -624,6 +679,7 @@ The same batches are scriptable, and are shared with the GUI:
 ./vidshrink.py list
 ./vidshrink.py run <batch>                              # resume; Ctrl-C stops cleanly
 ./vidshrink.py run <batch> --parallel 1                 # one file at a time this run
+./vidshrink.py run <batch> --threads 8                  # cap CPU use this run (default: all but 2)
 ./vidshrink.py review <batch>                           # o/s/b per file, p plays
 ./vidshrink.py review <batch> --all keep-smaller
 ./vidshrink.py apply <batch>                            # --delete to skip the recycle bin
@@ -637,6 +693,82 @@ than H.265 and encoded faster, but needs a recent player (Android 10+, VLC,
 browsers). H.265 plays nearly everywhere. Windows' own player needs the
 "HEVC Video Extensions" from the Store, and VLC doesn't. QuickSync H.265 is
 5–10× faster than software for 0–10% more size. VP9 came last on every count.
+
+### Videos on an Android phone (adb)
+
+On the **Source** page, pick **Phone over USB (adb)** instead of a folder.
+Then choose the phone, a folder on it (common ones like Camera, Movies,
+Download and WhatsApp Video are offered, or use **Browse…**), and where the
+local copy goes (default `~/Videos/vidshrink-phone/<model>-<serial>/…`).
+After that the wizard runs as usual:
+
+- **Analyse** first copies the folder's videos to the PC (`adb pull`, dates
+  kept), then analyses the copy. The copy is resumable. Running it again only
+  fetches videos that are new or changed on the phone, and drops local copies
+  of videos you deleted on the phone. About 33 MB/s over USB 2, so roughly 5
+  minutes for 9 GB.
+- **Apply** applies the decisions to the copy, then sends the results back:
+  - a replaced video is overwritten on the phone, and `X.MOV` becomes `X.mp4`
+    with the `.MOV` deleted;
+  - "keep both" adds the new file beside the original;
+  - the file date is carried over, and Android re-indexes each file so the
+    Gallery shows the new size.
+
+  Originals deleted on the phone are gone from it, because Android has no
+  recycle bin over USB. Their local copies go where the Review page says,
+  the Recycle Bin by default, so they remain your safety net.
+
+How the phone side stays safe:
+- Each upload goes to a hidden temp name, is checked byte for byte, and only
+  then replaces the original.
+- A phone file that changed after the copy is left alone.
+- Push stops before the phone gets within 300 MB of full.
+- If the phone was unplugged, the results stay queued. The Review page says
+  so, and **Send to phone…** retries.
+- An upload interrupted by a crash is finished cleanly by the next send: a file
+  that had already landed is recognised (same size and date) and not sent
+  twice, and leftover temp files are deleted.
+
+Local copies are cleaned up as you go:
+- Once a file is safely on the phone, its working copy on the PC is deleted,
+  and so is the untouched copy of an original you kept. What did not reach the
+  phone stays until it is sent.
+- Deleting a batch deletes its local copy too, unless another batch uses it.
+  It warns first if results applied here never reached the phone.
+- Every local copy is recorded when copying starts, in
+  `~/.local/share/vidshrink/phone_copies.json`, and the copy folder is searched
+  as well. So a copy left behind by a crash, by closing the app early, or under
+  an old copy folder is never lost track of. The **Batches** page lists them
+  all under **Local copies of phone folders**, with size, the batch using each,
+  and its state. Copies no batch uses, or holding results that never reached
+  the phone, are highlighted. From there you can **Send to phone…** or
+  **Delete local copy…**. Deleting a copy a batch still uses deletes that
+  batch with it, after asking; nothing on the phone changes.
+- Reopening a phone batch after a crash finishes any cleanup it was in the
+  middle of.
+
+To prepare the phone:
+1. Turn on USB debugging: Settings → About phone → Software information →
+   tap Build number 7 times, then Developer options → USB debugging.
+2. Accept the prompt on the phone.
+
+For a phone that keeps its videos, prefer **H.265**: phones decode it in
+hardware. A Galaxy A34, for example, decodes HEVC in hardware but plays AV1
+only in software (dav1d).
+
+From a terminal, `phonesync.py` does the copy and send-back around the CLI:
+
+```bash
+./phonesync.py pull DCIM/Camera ~/phone/Camera       # -r for sub-folders, --min-mb N
+./vidshrink.py new ~/phone/Camera --run              # then review + apply as usual
+./phonesync.py status ~/phone/Camera                 # what push would change
+./phonesync.py push ~/phone/Camera                   # --drop-local: then delete synced copies
+./phonesync.py copies                                # every local copy, incl. leftovers
+./phonesync.py copies --delete ~/phone/Camera        # refused while a batch uses it
+```
+
+Mounting the phone over MTP doesn't work well for this; see
+[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md#phones-adb-not-mtp).
 
 ### Requirements
 
@@ -664,12 +796,17 @@ browsers). H.265 plays nearly everywhere. Windows' own player needs the
   says up front that it will delete permanently.
 - Batches are stored in `%APPDATA%\vidshrink\jobs` or
   `~/.local/share/vidshrink/jobs`.
+- Phone mode needs `adb`: Fedora `sudo dnf install android-tools`, Windows
+  Android SDK platform-tools. The adb on `PATH` is used, else
+  `~/Android/Sdk/platform-tools`.
 
 ## Files
 
 - `vidshrink_gui.py` — PyQt6/PySide6 wizard: select → encode (pause/resume) → review → apply
 - `vidshrink.py` — the same batches from the command line
 - `vidshrink_core.py` — probing, encoder detection, batch jobs, runner, apply logic (no GUI code)
+- `cpulimit.py` — the CPU budget shared by all the tools: all-but-two logical CPUs at low priority for every ffmpeg
+- `phonesync.py` — phone folder ⇄ local copy over adb (pull, push back, re-index, track local copies); used by the wizard's phone mode, or standalone
 - `gif2video.py` — GIF → video converter, local or directly on the phone over adb
 - `recompress.py` — CLI and pipeline
 - `mp4meta.py` — MP4 box parser, udta graft with chunk-offset fixup, timestamp restore

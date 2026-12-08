@@ -2,8 +2,9 @@
 """
 vidshrink wizard -- a Qt front end for vidshrink_core.
 
-    1 Source   pick a folder
-    2 Analyse  probe every video in it (nothing is changed)
+    1 Source   pick a folder -- on this computer, or on a phone over USB (adb)
+    2 Analyse  probe every video in it (nothing is changed); a phone folder is
+               first copied here, and the results go back to the phone on Apply
     3 Select   tick what to recompress: by size, by codec, or by hand
     4 Format   HEVC / AV1 / WebM, encoder, quality
     5 Encode   start, pause, resume, stop -- close the app and continue next week
@@ -20,6 +21,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vidshrink_core as core
+import phonesync as ps
 
 try:
     from PyQt6 import QtCore, QtGui, QtWidgets
@@ -183,11 +185,15 @@ class BatchesPage(Page):
     def __init__(self, win):
         super().__init__(win)
         lay = QtWidgets.QVBoxLayout(self)
+        split = QtWidgets.QSplitter(Qt.Orientation.Vertical)
+        top = QtWidgets.QWidget()
+        tl = QtWidgets.QVBoxLayout(top)
+        tl.setContentsMargins(0, 0, 0, 0)
         self.model = QtGui.QStandardItemModel(0, 5)
         self.model.setHorizontalHeaderLabels(["Batch", "Folder", "Created", "Progress", "State"])
         self.view, self.proxy = make_table(self.model, stretch_col=1)
         self.view.doubleClicked.connect(lambda *_: self.open_selected())
-        lay.addWidget(self.view, 1)
+        tl.addWidget(self.view, 1)
         row = QtWidgets.QHBoxLayout()
         self.b_open = QtWidgets.QPushButton("Continue / review")
         self.b_open.clicked.connect(self.open_selected)
@@ -196,9 +202,42 @@ class BatchesPage(Page):
         row.addWidget(self.b_open)
         row.addWidget(self.b_del)
         row.addStretch(1)
-        lay.addLayout(row)
+        tl.addLayout(row)
         self.empty = label("No batches yet. Click “New batch” to pick a folder.", muted=True)
-        lay.addWidget(self.empty)
+        tl.addWidget(self.empty)
+        split.addWidget(top)
+
+        # Local copies of phone folders: every one on this computer, including those
+        # a closed or crashed session left behind (phonesync keeps a record of each).
+        self.copies_box = QtWidgets.QGroupBox("Local copies of phone folders")
+        cl = QtWidgets.QVBoxLayout(self.copies_box)
+        self.copies_note = label("", muted=True)
+        cl.addWidget(self.copies_note)
+        self.cmodel = QtGui.QStandardItemModel(0, 5)
+        self.cmodel.setHorizontalHeaderLabels(["Phone folder", "Local copy", "Size", "Used by",
+                                               "State"])
+        self.cview, self.cproxy = make_table(self.cmodel, stretch_col=1)
+        self.cview.doubleClicked.connect(lambda *_: self.open_copy())
+        self.cview.selectionModel().currentRowChanged.connect(lambda *_: self.copy_buttons())
+        cl.addWidget(self.cview, 1)
+        crow = QtWidgets.QHBoxLayout()
+        self.b_copen = QtWidgets.QPushButton("Open folder")
+        self.b_copen.clicked.connect(self.open_copy)
+        self.b_csend = QtWidgets.QPushButton("Send to phone…")
+        self.b_csend.setToolTip("Send results applied here that never reached the phone")
+        self.b_csend.clicked.connect(self.send_copy)
+        self.b_cdel = QtWidgets.QPushButton("Delete local copy…")
+        self.b_cdel.setToolTip("Delete this copy from the computer; nothing on the phone changes")
+        self.b_cdel.clicked.connect(self.delete_copy)
+        for b in (self.b_copen, self.b_csend, self.b_cdel):
+            crow.addWidget(b)
+        crow.addStretch(1)
+        cl.addLayout(crow)
+        split.addWidget(self.copies_box)
+        split.setSizes([430, 230])
+        lay.addWidget(split, 1)
+        self.copies_box.setVisible(False)
+        self.jobs, self.copies, self._copies_token = [], [], 0
 
     def enter(self):
         self.jobs = core.Job.list_all()
@@ -213,8 +252,11 @@ class BatchesPage(Page):
             prog = f"{c['done'] + c['applied']}/{c['total']} encoded"
             if src:
                 prog += f" · {core.human(src)} → {core.human(out)}"
+            ph = j.data.get("phone")
+            where = (f"Phone {ph['model'] or ph['serial']}: {ph['remote_root']}" if ph
+                     else j.data["source_root"])
             self.model.appendRow([
-                name, text_item(j.data["source_root"], j.data["source_root"]),
+                name, text_item(where, j.data["source_root"]),
                 text_item(j.data["created"]),
                 num_item(prog, (c["done"] + c["applied"]) / max(1, c["total"])),
                 text_item(state)])
@@ -222,6 +264,186 @@ class BatchesPage(Page):
         self.empty.setVisible(not self.jobs)
         if self.jobs:
             self.view.selectRow(0)
+        self.refresh_copies()
+
+    # ---- local copies of phone folders
+    def copy_base(self):
+        return self.win.settings.value("phone_mirror", "", str) or default_phone_base()
+
+    def refresh_copies(self):
+        self._copies_token += 1
+        token, base = self._copies_token, self.copy_base()
+
+        def done(rows):
+            if token != self._copies_token:
+                return                      # a newer refresh is on its way
+            if isinstance(rows, Exception):
+                self.copies_box.setVisible(True)
+                self.copies_note.setText(f"Could not list the local copies: {rows}")
+                return
+            self.fill_copies(rows)
+
+        run_in_thread(lambda emit: ps.list_copies([base]), done)
+
+    def users_of(self, path):
+        path = os.path.abspath(path)
+        return [j for j in self.jobs if os.path.abspath(j.data["source_root"]) == path]
+
+    def fill_copies(self, rows):
+        idx = self.cview.currentIndex()
+        keep = self.cproxy.index(idx.row(), 0).data(Qt.ItemDataRole.UserRole) \
+            if idx.isValid() else None
+        self.copies = rows
+        self.cmodel.removeRows(0, self.cmodel.rowCount())
+        leftover = 0
+        for r in rows:
+            users = self.users_of(r["path"])
+            if r["busy"]:
+                state, warn = "copying to or from the phone now", False
+            elif r["damaged"]:
+                state, warn = "its record is unreadable — delete it", True
+            elif r["pending"]:
+                g = r["pending_gain"]
+                state, warn = (f"{r['pending']} result(s) never reached the phone ("
+                               + (f"{core.human(g)} to free there)" if g >= 0 else
+                                  f"{core.human(-g)} more needed there)")), True
+            elif not users:
+                state, warn = "left over — no batch uses it", True
+            else:
+                state, warn = "in use", False
+            leftover += warn
+            where = f"{r['model'] or r['serial']}: {r['remote_root']}"
+            name = text_item(where, where)
+            name.setData(r["path"], Qt.ItemDataRole.UserRole)
+            size = num_item(f"{core.human(r['bytes'])} · {r['videos']} video(s)", r["bytes"])
+            names = ", ".join(j.data["name"] for j in users)
+            st = text_item(state, state)
+            if warn:
+                st.setForeground(QtGui.QBrush(QtGui.QColor("#b9770e")))
+                f = st.font()
+                f.setBold(True)
+                st.setFont(f)
+            self.cmodel.appendRow([name, text_item(r["path"], r["path"]), size,
+                                   text_item(names or "—", names or None), st])
+        total = sum(r["bytes"] for r in rows)
+        note = (f"{len(rows)} local cop{'y' if len(rows) == 1 else 'ies'} of phone folders, "
+                f"{core.human(total)} on this computer.")
+        if leftover:
+            note += (f" {leftover} need{'s' if leftover == 1 else ''} attention: left behind by "
+                     "a session that was closed or crashed, or holding results not sent. Delete "
+                     "what you no longer need — nothing on the phone changes.")
+        self.copies_note.setText(note)
+        self.copies_box.setVisible(bool(rows))
+        for k in range(self.cproxy.rowCount()):
+            if self.cproxy.index(k, 0).data(Qt.ItemDataRole.UserRole) == keep:
+                self.cview.selectRow(k)
+                break
+        else:
+            if rows:
+                self.cview.selectRow(0)
+        self.copy_buttons()
+
+    def selected_copy(self):
+        idx = self.cview.currentIndex()
+        if not idx.isValid():
+            return None
+        path = self.cproxy.index(idx.row(), 0).data(Qt.ItemDataRole.UserRole)
+        return next((r for r in self.copies if r["path"] == path), None)
+
+    def copy_buttons(self):
+        r = self.selected_copy()
+        self.b_copen.setEnabled(bool(r))
+        self.b_csend.setEnabled(bool(r and r["pending"] and not r["busy"]))
+        self.b_cdel.setEnabled(bool(r and not r["busy"]))
+
+    def open_copy(self):
+        r = self.selected_copy()
+        if r and os.path.isdir(r["path"]):
+            core.open_in_player(r["path"])
+
+    def busy_users(self, users):
+        """A using batch that is encoding, here or in another window."""
+        return next((j for j in users if j.lock_holder()), None)
+
+    def send_copy(self):
+        r = self.selected_copy()
+        if not r or not r["pending"]:
+            return
+        path = r["path"]
+        users = self.users_of(path)
+        prog = QtWidgets.QProgressDialog("Sending to the phone…", None, 0, max(1, r["pending"]), self)
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.setMinimumDuration(300)
+        prog.setMinimumWidth(520)
+
+        def work(emit):
+            pres = ps.push(path, on_event=emit)
+            # What reached the phone is identical there: its local copy can go, and
+            # so can those of the batches' other applied files (kept originals).
+            n, b = ps.drop_synced(path, pres["sent"])
+            for j in users:
+                n2, b2 = ReviewPage.drop_local(core.Job.load(j.path))
+                n, b = n + n2, b + b2
+            return pres, (n, b)
+
+        def done(res):
+            prog.close()
+            rp = self.win.p_review
+            if isinstance(res, Exception):
+                QtWidgets.QMessageBox.warning(self, APP_TITLE, rp.phone_report(res))
+            else:
+                pres, (n_drop, b_drop) = res
+                QtWidgets.QMessageBox.information(
+                    self, APP_TITLE, rp.phone_report(pres)
+                    + (f"\n\nLocal copies deleted: {n_drop} ({core.human(b_drop)})." if n_drop
+                       else ""))
+            self.enter()
+
+        run_in_thread(work, done, lambda e: ReviewPage.progress_event(prog, e))
+
+    def delete_copy(self):
+        r = self.selected_copy()
+        if not r or r["busy"]:
+            return
+        path = r["path"]
+        users = self.users_of(path)
+        busy = self.busy_users(users)
+        if busy:
+            QtWidgets.QMessageBox.information(
+                self, APP_TITLE, f"Batch “{busy.data['name']}” is encoding from this copy; "
+                                 "stop it first.")
+            return
+        msg = (f"Delete the local copy of {r['model'] or r['serial']}: {r['remote_root']}?\n\n"
+               f"{path}\n{core.human(r['bytes'])}, {r['videos']} video(s).\n\n"
+               "Nothing on the phone changes.")
+        if r["pending"]:
+            msg += (f"\n\n{r['pending']} result(s) applied here never reached the phone. "
+                    "They are lost with the copy; the phone keeps its originals. "
+                    "(“Send to phone” first to keep them.)")
+        if users:
+            n_done = sum(j.counts()["done"] for j in users)
+            msg += ("\n\nThe batch" + ("es " if len(users) > 1 else " ")
+                    + ", ".join(f"“{j.data['name']}”" for j in users)
+                    + (" use" if len(users) > 1 else " uses") + " this copy and "
+                    + ("are" if len(users) > 1 else "is") + " deleted with it.")
+            if n_done:
+                msg += f" {n_done} encoded result(s) not applied yet are lost."
+        if QtWidgets.QMessageBox.question(self, APP_TITLE, msg) != \
+                QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        try:
+            for j in users:
+                j.delete()
+        except core.JobBusy as e:
+            QtWidgets.QMessageBox.warning(self, APP_TITLE, str(e))
+            self.enter()
+            return
+        if self.win.job and any(j.id == self.win.job.id for j in users):
+            self.win.job = None
+        with_wait_cursor(lambda: ps.remove_mirror(path, r.get("base")))
+        if os.path.exists(path):
+            QtWidgets.QMessageBox.warning(self, APP_TITLE, f"Some files could not be deleted:\n{path}")
+        self.enter()
 
     def selected_job(self):
         idx = self.view.currentIndex()
@@ -239,11 +461,34 @@ class BatchesPage(Page):
         j = self.selected_job()
         if not j:
             return
+        if j.lock_holder():
+            QtWidgets.QMessageBox.information(self, APP_TITLE,
+                                              f"Batch “{j.data['name']}” is encoding; stop it first.")
+            return
         c = j.counts()
         msg = f"Delete batch “{j.data['name']}”?"
         if c["done"]:
             msg += (f"\n\n{c['done']} encoded file(s) have not been applied and will be "
                     "deleted. Your original videos are not touched.")
+        ph = j.data.get("phone")
+        mirror = os.path.abspath(j.data["source_root"])
+        drop_mirror = False
+        if ph and os.path.isfile(os.path.join(mirror, ps.MANIFEST)):
+            others = [o.data["name"] for o in self.jobs
+                      if o.id != j.id and os.path.abspath(o.data["source_root"]) == mirror]
+            if others:
+                msg += (f"\n\nThe local copy of the phone folder is kept: batch "
+                        f"“{others[0]}” uses it too.")
+            else:
+                drop_mirror = True
+                n_left, b_left = ps.local_bytes(mirror)
+                n_pend, _ = ps.pending(mirror)
+                msg += (f"\n\nIts local copy of the phone folder is deleted too: {n_left} "
+                        f"video(s), {core.human(b_left)}, in\n{mirror}\nNothing on the phone "
+                        "changes.")
+                if n_pend:
+                    msg += (f"\n\n{n_pend} result(s) applied here never reached the phone. "
+                            "They are lost with it; the phone keeps its originals.")
         if QtWidgets.QMessageBox.question(self, APP_TITLE, msg) != \
                 QtWidgets.QMessageBox.StandardButton.Yes:
             return
@@ -251,6 +496,11 @@ class BatchesPage(Page):
             j.delete()
         except core.JobBusy as e:
             QtWidgets.QMessageBox.warning(self, APP_TITLE, str(e))
+            drop_mirror = False
+        if drop_mirror:
+            with_wait_cursor(lambda: ps.remove_mirror(mirror, ph.get("base")))
+        if self.win.job and self.win.job.id == j.id:
+            self.win.job = None
         self.enter()
 
     def on_next(self):
@@ -290,6 +540,289 @@ class SizeEdit(QtWidgets.QWidget):
         return int(self.val.value() * UNITS[self.unit.currentText()])
 
 
+USB2_RATE = 33e6   # bytes/s measured pulling from a Galaxy A34; USB 3 phones go faster
+
+
+def default_phone_base():
+    videos = QtCore.QStandardPaths.writableLocation(
+        QtCore.QStandardPaths.StandardLocation.MoviesLocation) or os.path.expanduser("~")
+    return os.path.join(videos, "vidshrink-phone")
+
+
+class PhoneFolderDialog(QtWidgets.QDialog):
+    """Folder tree of the phone, read over adb one level at a time."""
+
+    def __init__(self, parent, phone, current):
+        super().__init__(parent)
+        self.setWindowTitle(f"Folder on {phone.model or phone.serial}")
+        self.resize(520, 560)
+        self.phone = phone
+        lay = QtWidgets.QVBoxLayout(self)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.itemExpanded.connect(self.expand)
+        self.tree.currentItemChanged.connect(
+            lambda it, *_: self.where.setText(it.data(0, Qt.ItemDataRole.UserRole) if it else ""))
+        self.tree.itemDoubleClicked.connect(lambda *_: self.accept())
+        lay.addWidget(self.tree, 1)
+        self.where = label("", muted=True)
+        lay.addWidget(self.where)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok
+                                        | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        with_wait_cursor(lambda: self.populate(current))
+
+    def add(self, parent, text, path):
+        it = QtWidgets.QTreeWidgetItem([text])
+        it.setData(0, Qt.ItemDataRole.UserRole, path)
+        it.addChild(QtWidgets.QTreeWidgetItem(["…"]))      # placeholder: has an arrow
+        (parent.addChild if parent else self.tree.addTopLevelItem)(it)
+        return it
+
+    def expand(self, it):
+        if it.childCount() == 1 and it.child(0).data(0, Qt.ItemDataRole.UserRole) is None:
+            path = it.data(0, Qt.ItemDataRole.UserRole)
+            names = with_wait_cursor(lambda: self.phone.list_dirs(path))
+            it.takeChildren()
+            for n in names:
+                self.add(it, n, f"{path}/{n}")
+
+    def populate(self, current):
+        current = ps.normalize_remote(current or "/sdcard/DCIM/Camera")
+        for text, path in self.phone.storages():
+            it = self.add(None, text, path)
+            if current == path or current.startswith(path + "/"):
+                # Open the tree down to the current folder.
+                for part in current[len(path):].strip("/").split("/"):
+                    it.setExpanded(True)
+                    nxt = next((it.child(k) for k in range(it.childCount())
+                                if it.child(k).text(0) == part), None)
+                    if not nxt:
+                        break
+                    it = nxt
+                self.tree.setCurrentItem(it)
+
+    def selected(self):
+        it = self.tree.currentItem()
+        return it.data(0, Qt.ItemDataRole.UserRole) if it else None
+
+
+def with_wait_cursor(fn):
+    QtWidgets.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+        return fn()
+    finally:
+        QtWidgets.QApplication.restoreOverrideCursor()
+
+
+class PhonePanel(QtWidgets.QWidget):
+    """Source page, phone mode: which phone, which folder on it, where the local
+    copy goes. The copy itself happens on the Analyse page."""
+
+    def __init__(self, page):
+        super().__init__()
+        self.page = page
+        st = page.win.settings
+        g = QtWidgets.QGridLayout(self)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setColumnStretch(1, 1)
+        g.addWidget(QtWidgets.QLabel("Phone"), 0, 0)
+        r = QtWidgets.QHBoxLayout()
+        self.device = QtWidgets.QComboBox()
+        self.device.currentIndexChanged.connect(self.device_changed)
+        b = QtWidgets.QPushButton("Refresh")
+        b.clicked.connect(self.refresh)
+        r.addWidget(self.device, 1)
+        r.addWidget(b)
+        g.addLayout(r, 0, 1)
+        self.dev_note = label("", muted=True)
+        self.dev_note.hide()
+        g.addWidget(self.dev_note, 1, 1)
+        g.addWidget(QtWidgets.QLabel("Folder on the phone"), 2, 0)
+        r = QtWidgets.QHBoxLayout()
+        self.folder = QtWidgets.QComboBox()
+        self.folder.setEditable(True)
+        self.folder.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        self.folder.setEditText(st.value("phone_folder", "/sdcard/DCIM/Camera", str))
+        self.folder.editTextChanged.connect(self.folder_changed)
+        self.b_browse = QtWidgets.QPushButton("Browse…")
+        self.b_browse.clicked.connect(self.browse)
+        r.addWidget(self.folder, 1)
+        r.addWidget(self.b_browse)
+        g.addLayout(r, 2, 1)
+        self.info = label("", muted=True)
+        g.addWidget(self.info, 3, 1)
+        g.addWidget(QtWidgets.QLabel("Local copy in"), 4, 0)
+        r = QtWidgets.QHBoxLayout()
+        self.base = QtWidgets.QLineEdit(st.value("phone_mirror", "", str) or default_phone_base())
+        self.base.textChanged.connect(self.folder_changed)
+        b = QtWidgets.QPushButton("Browse…")
+        b.clicked.connect(self.browse_base)
+        r.addWidget(self.base, 1)
+        r.addWidget(b)
+        g.addLayout(r, 4, 1)
+        self.mirror_note = label("", muted=True)
+        g.addWidget(self.mirror_note, 5, 1)
+        self.phones, self.listed, self.gen = [], False, 0
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(500)
+        self.timer.timeout.connect(self.count_videos)
+
+    # ---- device
+    def set_note(self, text):
+        self.dev_note.setText(text)
+        self.dev_note.setVisible(bool(text))
+
+    def refresh(self):
+        self.set_note("Looking for phones…")
+
+        def done(res):
+            self.listed = True
+            if isinstance(res, Exception):
+                self.phones = []
+                self.set_note(str(res))
+            else:
+                self.phones = res
+            keep = self.device.currentData()
+            self.device.blockSignals(True)
+            self.device.clear()
+            for serial, state, model in self.phones:
+                if state == "device":
+                    self.device.addItem(f"{model or 'Android phone'}  ({serial})", serial)
+            k = self.device.findData(keep)
+            self.device.setCurrentIndex(max(k, 0))
+            self.device.blockSignals(False)
+            if not isinstance(res, Exception):
+                waiting = [s for s, st, _ in self.phones if st == "unauthorized"]
+                if waiting:
+                    self.set_note("A phone is waiting for permission: unlock it and tap "
+                                          "“Allow” on the USB debugging prompt, then Refresh.")
+                elif not self.device.count():
+                    self.set_note(
+                        "No phone found. Connect it with a USB cable and turn on USB debugging: "
+                        "Settings → About phone → Software information → tap “Build number” "
+                        "7 times; then Settings → Developer options → USB debugging. Accept the "
+                        "prompt on the phone, then Refresh.")
+                else:
+                    self.set_note("")
+            self.device_changed()
+        run_in_thread(lambda emit: ps.devices(), done)
+
+    def phone(self):
+        serial = self.device.currentData()
+        if not serial:
+            return None
+        model = next((m for s, _, m in self.phones if s == serial), "")
+        return ps.Phone(serial, model)
+
+    def device_changed(self, *_):
+        phone = self.phone()
+        self.b_browse.setEnabled(phone is not None)
+        if phone:
+            def done(res):
+                if isinstance(res, Exception) or self.phone() is None \
+                        or self.phone().serial != phone.serial:
+                    return
+                text = self.folder.currentText()
+                self.folder.blockSignals(True)
+                self.folder.clear()
+                self.folder.addItems(res)
+                self.folder.setEditText(text)
+                self.folder.blockSignals(False)
+            run_in_thread(lambda emit: phone.common_folders(), done)
+        self.folder_changed()
+
+    # ---- folder
+    def remote(self):
+        t = self.folder.currentText().strip()
+        return ps.normalize_remote(t) if t else ""
+
+    def mirror(self):
+        phone = self.phone()
+        return ps.mirror_path(self.base.text().strip(), phone, self.remote()) if phone else ""
+
+    def ready(self):
+        return self.phone() is not None and bool(self.remote()) and bool(self.base.text().strip())
+
+    def selection(self):
+        phone = self.phone()
+        return {"serial": phone.serial, "model": phone.model, "remote_root": self.remote(),
+                "mirror": self.mirror(), "base": os.path.abspath(self.base.text().strip())}
+
+    def folder_changed(self, *_):
+        m = self.mirror()
+        self.mirror_note.setText(f"Copied to {m}" if m else "")
+        self.schedule_count()
+        if self.page.win.page() is not None:
+            self.page.win.update_nav()
+
+    def schedule_count(self):
+        if self.isVisible() or self.page.phone_mode():
+            self.info.setText("Counting videos…" if self.phone() and self.remote() else "")
+            self.timer.start()
+
+    def count_videos(self):
+        phone, root = self.phone(), self.remote()
+        if not phone or not root:
+            self.info.setText("")
+            return
+        self.gen += 1
+        gen, recursive, mirror = self.gen, self.page.recursive.isChecked(), self.mirror()
+
+        def work(emit):
+            if not phone.is_dir(root):
+                return None
+            found = phone.list_videos(root, recursive)
+            man = ps.load_manifest(mirror) if os.path.isdir(mirror) else None
+            have = man["files"] if man and man["remote_root"] == root else {}
+            new, sent = [], 0
+            for rel, (size, mtime) in found.items():
+                m = have.get(rel)
+                if not m or (m["size"], m["mtime"]) != (size, mtime):
+                    new.append(size)
+                elif m.get("local") is False:
+                    sent += 1                 # recompressed and sent back already
+            return len(found), sum(s for s, _ in found.values()), len(new), sum(new), sent
+
+        def done(res):
+            if gen != self.gen:
+                return
+            if isinstance(res, Exception):
+                self.info.setText(f"Could not read the phone: {res}")
+            elif res is None:
+                self.info.setText("This folder does not exist on the phone.")
+            else:
+                n, total, n_new, new, sent = res
+                txt = f"{n} video(s), {core.human(total)}"
+                if sent:
+                    txt += f" · {sent} already done by an earlier batch (not copied again)"
+                if n - n_new - sent > 0:
+                    txt += f" · {n - n_new - sent} already copied"
+                if n_new:
+                    mins = new / USB2_RATE / 60
+                    txt += (f" · {n_new} to copy ({core.human(new)}, about "
+                            f"{max(1, round(mins))} min over USB 2)")
+                self.info.setText(txt + ".  The size limit and file types below also apply.")
+        run_in_thread(work, done)
+
+    def browse(self):
+        phone = self.phone()
+        if not phone:
+            return
+        dlg = PhoneFolderDialog(self, phone, self.remote())
+        if dlg.exec() and dlg.selected():
+            self.folder.setEditText(dlg.selected())
+
+    def browse_base(self):
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, "Where to keep the local copy",
+                                                       self.base.text() or os.path.expanduser("~"))
+        if d:
+            self.base.setText(d)
+
+
 class SourcePage(Page):
     title = "1 · Choose a folder"
     subtitle = ("Pick the folder and which files to examine. Nothing is changed until you approve "
@@ -301,7 +834,18 @@ class SourcePage(Page):
         super().__init__(win)
         st = win.settings
         lay = QtWidgets.QVBoxLayout(self)
-        row = QtWidgets.QHBoxLayout()
+        mrow = QtWidgets.QHBoxLayout()
+        self.m_local = QtWidgets.QRadioButton("Folder on this computer")
+        self.m_phone = QtWidgets.QRadioButton("Phone over USB (adb)")
+        self.m_phone.setToolTip("Android phone with USB debugging on. Its videos are copied here, "
+                                "encoded, and the results sent back when you apply.")
+        mrow.addWidget(self.m_local)
+        mrow.addWidget(self.m_phone)
+        mrow.addStretch(1)
+        lay.addLayout(mrow)
+        self.local_box = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self.local_box)
+        row.setContentsMargins(0, 0, 0, 0)
         self.path = QtWidgets.QLineEdit()
         self.path.setPlaceholderText("Folder with videos…")
         self.path.textChanged.connect(lambda *_: self.win.update_nav())
@@ -309,10 +853,18 @@ class SourcePage(Page):
         b.clicked.connect(self.browse)
         row.addWidget(self.path, 1)
         row.addWidget(b)
-        lay.addLayout(row)
+        lay.addWidget(self.local_box)
+        self.phone_box = PhonePanel(self)
+        lay.addWidget(self.phone_box)
         self.recursive = QtWidgets.QCheckBox("Include subfolders")
         self.recursive.setChecked(st.value("recursive", True, bool))
+        self.recursive.toggled.connect(lambda *_: self.phone_box.schedule_count())
         lay.addWidget(self.recursive)
+        (self.m_phone if st.value("source_mode", "local", str) == "phone"
+         else self.m_local).setChecked(True)
+        self.m_phone.toggled.connect(self.mode_changed)
+        self.local_box.setVisible(not self.phone_mode())     # adb is asked on enter()
+        self.phone_box.setVisible(self.phone_mode())
 
         box = QtWidgets.QGroupBox("Which files to examine")
         bl = QtWidgets.QVBoxLayout(box)
@@ -361,9 +913,21 @@ class SourcePage(Page):
     def exts(self):
         return [e for e, cb in self.ext_boxes.items() if cb.isChecked()]
 
+    def phone_mode(self):
+        return self.m_phone.isChecked()
+
+    def mode_changed(self, *_):
+        self.local_box.setVisible(not self.phone_mode())
+        self.phone_box.setVisible(self.phone_mode())
+        if self.phone_mode() and not self.phone_box.listed:
+            self.phone_box.refresh()
+        self.win.update_nav()
+
     def enter(self):
         if not self.path.text():
             self.path.setText(self.win.settings.value("last_folder", "", str))
+        if self.phone_mode():
+            self.phone_box.refresh()
 
     def browse(self):
         d = QtWidgets.QFileDialog.getExistingDirectory(self, "Folder with videos",
@@ -372,15 +936,25 @@ class SourcePage(Page):
             self.path.setText(d)
 
     def can_next(self):
-        return os.path.isdir(self.path.text()) and bool(self.exts())
+        if not self.exts():
+            return False
+        return self.phone_box.ready() if self.phone_mode() else os.path.isdir(self.path.text())
 
     def on_next(self):
         st = self.win.settings
-        st.setValue("last_folder", self.path.text())
+        st.setValue("source_mode", "phone" if self.phone_mode() else "local")
         st.setValue("recursive", self.recursive.isChecked())
         st.setValue("exts", self.exts())
         st.setValue("examine_min", self.min_size.bytes())
-        self.win.source = os.path.abspath(self.path.text())
+        if self.phone_mode():
+            self.win.phone = self.phone_box.selection()
+            self.win.source = self.win.phone["mirror"]
+            st.setValue("phone_folder", self.win.phone["remote_root"])
+            st.setValue("phone_mirror", self.phone_box.base.text())
+        else:
+            st.setValue("last_folder", self.path.text())
+            self.win.phone = None
+            self.win.source = os.path.abspath(self.path.text())
         self.win.criteria = {"recursive": self.recursive.isChecked(), "exts": self.exts(),
                              "min_size": self.min_size.bytes()}
         self.win.go(self.win.p_analyse)
@@ -452,24 +1026,65 @@ class AnalysePage(Page):
         self.again_btn.setEnabled(False)
         self.bar.setRange(0, 0)
         c = self.win.criteria
-        self.status.setText(f"Looking for files in {self.win.source}…")
-        root, cancel = self.win.source, self.cancel
+        root, cancel, ph = self.win.source, self.cancel, self.win.phone
+        self.status.setText(f"Reading {ph['remote_root']} on the phone…" if ph
+                            else f"Looking for files in {root}…")
         rep = {}
 
         def work(emit):
+            pulled = None
+            if ph:
+                # Copy first (resumable: what is already here is not copied again),
+                # then analyse the copy exactly like a local folder.
+                pulled = ps.pull(ps.Phone(ph["serial"], ph["model"]), ph["remote_root"], root,
+                                 exts=c["exts"], min_size=c["min_size"], recursive=c["recursive"],
+                                 cancel=cancel, on_event=lambda e: emit(("phone", e)),
+                                 base=ph.get("base"))
+                if pulled["cancelled"]:
+                    return None, None, pulled
             found = core.scan(root, recursive=c["recursive"], cancel=cancel, exts=c["exts"],
                               min_size=c["min_size"], report=rep,
                               progress=lambda d, t, rel: emit((d, t, rel)))
-            return found, rep
+            return found, rep, pulled
         run_in_thread(work, lambda res: self.done(res, gen),
                       lambda ev: gen == self.gen and self.progress(ev))
         self.win.update_nav()
 
     def progress(self, ev):
+        if ev[0] == "phone":
+            e = ev[1]
+            if e["type"] == "pull":
+                mb = 1 << 20                     # QProgressBar is int32: count in MB
+                self.bar.setRange(0, max(1, e["total"] // mb))
+                self.bar.setValue(e["done"] // mb)
+                eta = int(e["eta"])
+                self.status.setText(
+                    f"Copying from the phone {e['n']} of {e['of']}: {e['rel']}\n"
+                    f"{core.human(e['done'])} of {core.human(e['total'])} · "
+                    f"{core.human(e['rate'])}/s · {eta // 60}:{eta % 60:02d} left")
+            return
         d, t, rel = ev
         self.bar.setRange(0, t)
         self.bar.setValue(d)
         self.status.setText(f"Examining {d} of {t}: {rel}")
+
+    @staticmethod
+    def pull_summary(p):
+        txt = f"From the phone: {p['found']} video(s) there"
+        if p["pulled"]:
+            txt += f", {p['pulled']} copied now ({core.human(p['bytes'])})"
+        if p["skipped"]:
+            txt += f", {p['skipped']} already copied before"
+        if p.get("done_before"):
+            txt += f", {p['done_before']} done by an earlier batch (skipped)"
+        if p["removed"]:
+            txt += f", {p['removed']} local cop(ies) removed (deleted on the phone)"
+        lines = [txt + "."]
+        for rel in p["conflicts"]:
+            lines.append(f"  Not copied: {rel} — changed on the phone and here since the last copy")
+        for rel, why in p["errors"]:
+            lines.append(f"  Could not copy {rel}: {why}")
+        return lines
 
     def done(self, res, gen):
         if gen != self.gen:                  # a scan the user already walked away from
@@ -483,11 +1098,18 @@ class AnalysePage(Page):
             self.status.setText(f"Analysis failed: {res}")
             self.win.update_nav()
             return
-        found, rep = res
+        found, rep, pulled = res
+        if found is None:                       # cancelled while copying from the phone
+            self.status.setText(f"Cancelled while copying: {pulled['pulled']} file(s) copied "
+                                "are kept. “Analyse again” continues where it stopped.")
+            self.account.setText("\n".join(self.pull_summary(pulled)))
+            self.win.update_nav()
+            return
         self.win.infos, self.win.scan_report = found, rep
         self.status.setText(("Cancelled — showing what was examined so far. " if rep["cancelled"]
                              else "Done. ") + f"{len(found)} video(s) found.")
-        self.account.setText("\n".join(core.scan_summary(rep, len(found))))
+        self.account.setText("\n".join((self.pull_summary(pulled) if pulled else [])
+                                       + core.scan_summary(rep, len(found))))
         for codec, (n, b) in core.summarize(found).items():
             desc = core.CODEC_LABELS.get(codec, "")
             if codec in core.EFFICIENT_CODECS:
@@ -821,6 +1443,18 @@ class FormatPage(Page):
             "CPU core busy; two at once finish the batch 1.2-1.6x sooner. Automatic: "
             f"{', '.join(f'{core.BACKEND_LABELS.get(b, b)} {n}' for b, n in core.AUTO_PARALLEL.items())}.")
         form.addRow("Files at once", self.parallel)
+        n_cpu, auto = core.cpulimit.total(), core.cpulimit.default()
+        self.threads = QtWidgets.QSpinBox()
+        self.threads.setRange(0, n_cpu)
+        self.threads.setSpecialValueText(f"Automatic ({auto} of {n_cpu})")
+        self.threads.setSuffix(f" of {n_cpu}")
+        self.threads.setValue(min(n_cpu, win.settings.value("cpu_threads", 0, int)))
+        self.threads.setToolTip(
+            "Logical CPUs the encoding may use in total, shared by the files encoded at once "
+            "(encoder, decoding and the VMAF measurement), at low priority. Automatic leaves "
+            "two free so the computer stays responsive. Fewer also means less memory: "
+            "encoders allocate buffers per thread.")
+        form.addRow("CPU threads", self.threads)
         right.addWidget(form_box)
         self.name = QtWidgets.QLineEdit()
         self.name.setPlaceholderText("Batch name (optional)")
@@ -881,6 +1515,7 @@ class FormatPage(Page):
             if self.win.vmaf_ok:
                 self.vmaf.setChecked(bool(st.get("measure_vmaf", True)))
             self._select(self.parallel, int(st.get("parallel") or 0))
+            self.threads.setValue(int(st.get("cpu_threads") or 0))
             self.name.setText(job.data["name"])
             c = job.counts()
             todo = [it for it in job.items if it["status"] in ("pending", "failed", "running")
@@ -952,12 +1587,16 @@ class FormatPage(Page):
              "speed": self.speed.currentData(), "max_height": self.maxh.currentData(),
              "deinterlace": self.deint.isChecked(), "audio_kbps": self.audio.value(),
              "measure_vmaf": self.vmaf.isChecked(), "min_saving": self.minsave.value(),
-             "parallel": self.parallel.currentData()}
+             "parallel": self.parallel.currentData(), "cpu_threads": self.threads.value()}
+        self.win.settings.setValue("cpu_threads", self.threads.value())
         if self.edit_job is not None:
             return self.save_edit(s)
         try:
             job = core.Job.create(self.win.source, self.win.chosen, s,
                                   name=self.name.text().strip() or None)
+            if self.win.phone:                  # Apply sends the results back to it
+                job.data["phone"] = dict(self.win.phone)
+                job.save()
         except OSError as e:
             QtWidgets.QMessageBox.critical(self, APP_TITLE, f"Could not create the batch:\n{e}")
             return
@@ -1043,6 +1682,15 @@ class EncodePage(Page):
             b.setMinimumWidth(110)
             row.addWidget(b)
         row.addStretch(1)
+        self.vmaf_live = QtWidgets.QCheckBox("Measure quality (VMAF)")
+        self.vmaf_live.setToolTip(
+            "Score each new file against its original, for the Review page. Can be switched "
+            "while the batch runs: it applies from the next file that finishes encoding. "
+            "Off makes a batch faster and lighter (VMAF is CPU- and memory-heavy); files "
+            "encoded meanwhile show no score.")
+        self.vmaf_live.toggled.connect(self.set_vmaf)
+        row.addWidget(self.vmaf_live)
+        row.addSpacing(12)
         self.b_change = QtWidgets.QPushButton("Change format…")
         self.b_change.setToolTip("Pick another output format or quality for the rest of this "
                                  "batch (stops encoding first if it is running)")
@@ -1103,9 +1751,24 @@ class EncodePage(Page):
                 item.setToolTip(txt)
 
     # ---- page
+    def set_vmaf(self, on):
+        job = self.win.job
+        if job is None:
+            return
+        # The runner reads this setting when each file reaches its VMAF step.
+        with job.lock:
+            job.settings["measure_vmaf"] = bool(on)
+            job.save()
+        self.say("Quality measurement (VMAF) " + ("on" if on else "off")
+                 + " from the next file that finishes encoding.")
+
     def enter(self):
         job = self.win.job
         s = job.settings
+        self.vmaf_live.blockSignals(True)
+        self.vmaf_live.setEnabled(self.win.vmaf_ok)
+        self.vmaf_live.setChecked(bool(s.get("measure_vmaf", True)) and self.win.vmaf_ok)
+        self.vmaf_live.blockSignals(False)
         t = core.TARGETS[s["target"]]
         changes = len(job.data.get("history") or [])
         kept = sum(1 for it in job.items if it.get("target") and it["target"] != s["target"])
@@ -1250,7 +1913,9 @@ class EncodePage(Page):
             self._flight, self._of, self._finished, self._eta = {}, e["todo"], 0, None
             self._batch_line()
             self.say(f"{e['todo']} file(s) to encode"
-                     + (f", {e['workers']} at a time." if (e.get("workers") or 1) > 1 else "."))
+                     + (f", {e['workers']} at a time" if (e.get("workers") or 1) > 1 else "")
+                     + (f", on {e['threads']} of {core.cpulimit.total()} CPU threads at low "
+                        "priority." if e.get("threads") else "."))
         elif t == "item_start":
             bar.setValue(0)
             lbl.setText(f"{e['rel']}")
@@ -1402,14 +2067,22 @@ class ReviewPage(Page):
         split.setSizes([330, 380])
         lay.addWidget(split, 1)
 
+        self.phone_note = label("", muted=True)
+        lay.addWidget(self.phone_note)
         apply_row = QtWidgets.QHBoxLayout()
-        apply_row.addWidget(QtWidgets.QLabel("Replaced originals go to"))
+        self.mode_label = QtWidgets.QLabel("Replaced originals go to")
+        apply_row.addWidget(self.mode_label)
         self.mode = QtWidgets.QComboBox()
         if core.send2trash:
             self.mode.addItem("the Recycle Bin", "trash")
         self.mode.addItem("permanent deletion", "delete")
         apply_row.addWidget(self.mode)
         apply_row.addStretch(1)
+        self.b_push = QtWidgets.QPushButton("Send to phone…")
+        self.b_push.setToolTip("Send results already applied here, which have not reached the "
+                               "phone yet (it was unplugged, or full)")
+        self.b_push.clicked.connect(lambda: self.send_to_phone())
+        apply_row.addWidget(self.b_push)
         self.b_apply = QtWidgets.QPushButton("Apply decisions…")
         self.b_apply.setStyleSheet("font-weight: bold; padding: 6px 18px;")
         self.b_apply.clicked.connect(self.apply)
@@ -1423,6 +2096,14 @@ class ReviewPage(Page):
         return [it for it in self.win.job.items if it["status"] in ("done", "failed") or it["applied"]]
 
     def enter(self):
+        job = self.win.job
+        if job.data.get("phone") and not (self.win.p_encode.running() or job.busy_elsewhere()):
+            # Finish a cleanup a crash or a closed window interrupted: applied files
+            # that are on the phone already need no local copy.
+            try:
+                self.drop_local(job)
+            except OSError:
+                pass
         self.model.removeRows(0, self.model.rowCount())
         self.rows = {}
         for it in self.items():
@@ -1481,6 +2162,23 @@ class ReviewPage(Page):
             txt += "\nStill encoding — you can decide now; Apply unlocks when the batch stops."
         self.summary.setText(txt)
         self.b_apply.setEnabled(bool(core.plan(job)[0]) and not encoding)
+        ph = job.data.get("phone")
+        self.b_push.setVisible(bool(ph))
+        self.phone_note.setVisible(bool(ph))
+        self.mode_label.setText("Local copies of replaced originals go to" if ph
+                                else "Replaced originals go to")
+        if ph:
+            n, gain = ps.pending(job.data["source_root"])
+            note = (f"Phone batch — {ph['model'] or ph['serial']}, {ph['remote_root']}. "
+                    "Apply replaces the originals on the phone too: there they are deleted "
+                    "(Android has no recycle bin over USB), and their local copies go where "
+                    "you choose below. Once a file is safely on the phone, its working copy "
+                    "on this computer is deleted.")
+            if n:
+                note += (f"\n{n} result(s) applied here have not reached the phone yet "
+                         f"({core.human(gain)} to free there): use “Send to phone”.")
+            self.phone_note.setText(note)
+            self.b_push.setEnabled(bool(n) and not encoding)
 
     def selected_items(self):
         rels = {self.proxy.mapToSource(i).row() for i in self.view.selectionModel().selectedRows()}
@@ -1597,40 +2295,149 @@ class ReviewPage(Page):
         for _, a in actions:
             tally[a] = tally.get(a, 0) + 1
         mode = self.mode.currentData()
+        ph = job.data.get("phone")
         where = "moved to the Recycle Bin" if mode == "trash" else "PERMANENTLY DELETED"
-        msg = (f"{tally.get('keep_new', 0)} original(s) will be replaced by the new version "
-               f"(originals {where}).\n"
-               f"{tally.get('keep_original', 0)} file(s) keep the original (new version discarded).\n"
-               f"{tally.get('keep_both', 0)} file(s) keep both.\n\n"
-               f"Space freed: {core.human(freed)}\n\nProceed?")
+        if ph:
+            msg = (f"{tally.get('keep_new', 0)} video(s) on the phone will be replaced by the new "
+                   f"version: the originals are DELETED from the phone, and their local copies "
+                   f"{where}.\n"
+                   f"{tally.get('keep_original', 0)} file(s) keep the original (new version "
+                   "discarded).\n"
+                   f"{tally.get('keep_both', 0)} file(s) keep both (the new version is added to "
+                   "the phone beside the original).\n\n"
+                   f"Space freed on the phone: about {core.human(freed)}\n\n"
+                   "Keep the phone connected until it finishes. Proceed?")
+        else:
+            msg = (f"{tally.get('keep_new', 0)} original(s) will be replaced by the new version "
+                   f"(originals {where}).\n"
+                   f"{tally.get('keep_original', 0)} file(s) keep the original (new version "
+                   "discarded).\n"
+                   f"{tally.get('keep_both', 0)} file(s) keep both.\n\n"
+                   f"Space freed: {core.human(freed)}\n\nProceed?")
         if QtWidgets.QMessageBox.question(self, "Apply decisions", msg) != \
                 QtWidgets.QMessageBox.StandardButton.Yes:
             return
         self.b_apply.setEnabled(False)
-        prog = QtWidgets.QProgressDialog("Applying decisions…", None, 0, len(actions), self)
-        prog.setWindowModality(Qt.WindowModality.WindowModal)
-        prog.setMinimumDuration(300)
+        prog = self.progress_dialog("Applying decisions…", len(actions))
 
         def work(emit):
-            return core.apply_decisions(job, mode, on_event=emit)
-
-        def ev(e):
-            prog.setValue(e["n"])
-            prog.setLabelText(f"{e['rel']}")
+            res = core.apply_decisions(job, mode, on_event=emit)
+            pres, dropped = None, (0, 0)
+            if ph:
+                try:
+                    pres = ps.push(job.data["source_root"], on_event=emit)
+                except ps.PhoneError as e:      # the local part stands; Send to phone later
+                    pres = e
+                dropped = self.drop_local(job)
+            return res, pres, dropped
 
         def done(res):
             prog.close()
             if isinstance(res, Exception):
                 QtWidgets.QMessageBox.critical(self, APP_TITLE, f"Apply failed: {res}")
-            else:
-                n, errors, freed_now = res
-                text = f"Applied {n} decision(s). Freed {core.human(freed_now)}."
-                if errors:
-                    text += "\n\nProblems:\n" + "\n".join(f"• {r}: {e}" for r, e in errors[:15])
-                QtWidgets.QMessageBox.information(self, APP_TITLE, text)
+                self.enter()
+                return
+            (n, errors, freed_now), pres, dropped = res
+            text = (f"Applied {n} decision(s)" + (" on this computer." if ph else
+                                                   f". Freed {core.human(freed_now)}."))
+            if errors:
+                text += "\n\nProblems:\n" + "\n".join(f"• {r}: {e}" for r, e in errors[:15])
+            if ph:
+                text += "\n\n" + self.phone_report(pres) + "\n\n" + self.local_report(job, dropped)
+            QtWidgets.QMessageBox.information(self, APP_TITLE, text)
             self.enter()
 
-        run_in_thread(work, done, ev)
+        run_in_thread(work, done, lambda e: self.progress_event(prog, e))
+
+    def progress_dialog(self, text, n):
+        prog = QtWidgets.QProgressDialog(text, None, 0, max(1, n), self)
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.setMinimumDuration(300)
+        prog.setMinimumWidth(520)
+        return prog
+
+    @staticmethod
+    def progress_event(prog, e):
+        if e.get("type") == "push":
+            prog.setMaximum(e["of"])
+            prog.setValue(e["n"] - 1)
+            prog.setLabelText(f"Sending to the phone {e['n']} of {e['of']}:\n{e['rel']}")
+        else:
+            prog.setValue(e["n"])
+            prog.setLabelText(e["rel"])
+
+    @staticmethod
+    def phone_report(pres):
+        if isinstance(pres, Exception):
+            return f"Nothing was sent to the phone: {pres}\nUse “Send to phone” once it is back."
+        if not pres["of"]:
+            return "Nothing to change on the phone."
+        text = (f"Phone: {pres['done']} of {pres['of']} file(s) updated, "
+                + (f"{core.human(pres['freed'])} freed there." if pres["freed"] >= 0 else
+                   f"{core.human(-pres['freed'])} more used there (versions kept beside "
+                   "their original)."))
+        if pres["stopped"]:
+            text += f"\nStopped: {pres['stopped']}."
+        if pres["errors"]:
+            text += "\nNot done (the phone file was left as it was):\n" + "\n".join(
+                f"• {r}: {e}" for r, e in pres["errors"][:15])
+        if pres["stopped"] or pres["errors"]:
+            text += "\nWhat was not sent stays queued: use “Send to phone” to retry."
+        return text
+
+    @staticmethod
+    def drop_local(job):
+        """Delete the local copies of this batch's applied files that are now
+        identical to the phone's: the new version once it is on the phone, and the
+        untouched copy of a kept original. One that did not reach the phone (cable,
+        full phone) differs from the phone's file and stays, for Send to phone."""
+        root = job.data["source_root"]
+        rels = set()
+        for it in job.items:
+            if not it.get("applied"):
+                continue
+            rels.add(it["rel"].replace(os.sep, "/"))
+            fin = it.get("final")
+            if fin and os.path.abspath(fin).startswith(os.path.abspath(root) + os.sep):
+                rels.add(os.path.relpath(fin, root).replace(os.sep, "/"))
+        return ps.drop_synced(root, sorted(rels))
+
+    def local_report(self, job, dropped):
+        n_drop, b_drop = dropped
+        n_left, b_left = ps.local_bytes(job.data["source_root"])
+        text = (f"Local copies deleted: {n_drop} ({core.human(b_drop)})." if n_drop
+                else "No local copy deleted.")
+        if self.mode.currentData() == "trash":
+            text += " The originals replaced on the phone are in the Recycle Bin."
+        if n_left:
+            text += (f"\nStill on this computer: {n_left} video(s), {core.human(b_left)} — not in "
+                     "this batch, not decided yet, or not sent. Deleting the batch removes them.")
+        return text
+
+    def send_to_phone(self):
+        job = self.win.job
+        root = job.data["source_root"]
+        n, gain = ps.pending(root)
+        if not n:
+            return
+        self.b_push.setEnabled(False)
+        prog = self.progress_dialog("Sending to the phone…", n)
+
+        def work(emit):
+            pres = ps.push(root, on_event=emit)
+            return pres, self.drop_local(job)
+
+        def done(res):
+            prog.close()
+            if isinstance(res, Exception):
+                QtWidgets.QMessageBox.warning(self, APP_TITLE, self.phone_report(res))
+            else:
+                pres, dropped = res
+                QtWidgets.QMessageBox.information(
+                    self, APP_TITLE, self.phone_report(pres) + "\n\n" + self.local_report(job, dropped))
+            self.enter()
+
+        run_in_thread(work, done, lambda e: self.progress_event(prog, e))
 
     def on_next(self):
         self.win.go(self.win.p_batches)
@@ -1649,6 +2456,7 @@ class Window(QtWidgets.QMainWindow):
         if not self.restoreGeometry(self.settings.value("geometry", QtCore.QByteArray())):
             self.resize(1320, 820)
         self.source, self.infos, self.chosen = "", [], []
+        self.phone = None                 # {serial, model, remote_root, mirror} in phone mode
         self.criteria = {"recursive": True, "exts": list(core.VIDEO_EXTS), "min_size": 0}
         self.scan_report = {}
         self.job, self.runner, self.run_thread = None, None, None
