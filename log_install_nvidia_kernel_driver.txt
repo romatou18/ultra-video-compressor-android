@@ -1,0 +1,29 @@
+>>> 
+[29/29] Installing python3-rpmautospec-0:0.8.4-1.fc44.noarch                                                                                                                                                         100% |  34.2 KiB/s | 500.8 KiB |  00m15s
+Complete!
+romain@kea-laptop-048 ~ $ sudo akmods --force --kernels 7.3.7-200.fc44.x86_64
+
+Checking kmods exist for 7.3.7-200.fc44.x86_64 [  OK  ]
+romain@kea-laptop-048 ~ $ 
+romain@kea-laptop-048 ~ $ 
+romain@kea-laptop-048 ~ $ echo $?
+0
+romain@kea-laptop-048 ~ $ modinfo -k 7.3.7-200.fc44.x86_64 -F version nvidia
+620.73.04
+romain@kea-laptop-048 ~ $ 
+romain@kea-laptop-048 ~ $ 
+romain@kea-laptop-048 ~ $ sudo grubby --default-kernel
+/boot/vmlinuz-7.3.7-200.fc44.x86_64
+romain@kea-laptop-048 ~ $ 
+romain@kea-laptop-048 ~ $ 
+romain@kea-laptop-048 ~ $ sudo mokutil --import /etc/pki/akmods/certs/public_key.der
+input password: 
+input password again: 
+romain@kea-laptop-048 ~ $ 
+romain@kea-laptop-048 ~ $ 
+romain@kea-laptop-048 ~ $ 
+romain@kea-laptop-048 ~ $ sync
+romain@kea-laptop-048 ~ $ uname -r
+6.19.14-300.fc44.x86_64
+romain@kea-laptop-048 ~ $ 
+romain@kea-laptop-048 ~ $ 

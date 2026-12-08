@@ -93,6 +93,9 @@ carrying one fail verification and are left alone, which is the honest outcome.
 
 # Force a specific encoder
 ./recompress.py --out-dir /tmp/out --encoder cpu --cq 26
+
+# AV1 with SVT-AV1 instead of HEVC: smaller files, cq on SVT's scale (see below)
+./recompress.py --out-dir /tmp/out --codec av1
 ```
 
 ### Reusing the old script's log
@@ -301,6 +304,107 @@ NVENC quality flags worth knowing:
 later remux would drop the grafted atoms again. For an on-disk archive it buys
 nothing.
 
+### Where the frames travel: GPU pipeline, hardware decode, CPU threads
+
+**QSV and VA-API keep the video on the GPU.** The source is decoded by the
+GPU, rotated there (`vpp_qsv=transpose` / `transpose_vaapi`), and handed to the
+encoder without ever being copied to system memory. Before, the CPU decoded and
+rotated every frame and then uploaded it. On a 20 s 1080x2400 Samsung clip
+(i7-11850H, UHD graphics):
+
+| | time | CPU |
+|---|---|---|
+| `hevc_qsv`, CPU decode + upload | 14.8 s | 212% |
+| `hevc_qsv`, all on the GPU | 14.6 s | **16%** |
+| `hevc_vaapi`, CPU decode + `hwupload` | 11.8 s | 236% |
+| `hevc_vaapi`, all on the GPU | 11.7 s | **17%** |
+
+The hardware encoder sets the pace, so a file takes as long as before, but two
+CPU cores are no longer spent decoding and copying.
+
+- Rotation must be done explicitly. With frames in video memory ffmpeg skips
+  autorotate **silently**: the test clip came out sideways with its rotation tag
+  gone. The tool reads the display matrix and applies the matching transpose,
+  checked against autorotate for 90, -90 and 180 on 8- and 10-bit sources.
+  Mirrored matrices (and anything not a multiple of 90) take the CPU path.
+- Full range stays full range, and 10-bit stays 10-bit: P010 end to end, encoded
+  Main 10. On VA-API that is new: the old `format=nv12,hwupload` path truncated
+  10-bit sources to 8-bit.
+- If the GPU cannot take a file (a codec it does not decode, H.264 4:2:2...),
+  the encode is retried with CPU decode and the run prints a `[NOTE]`. Later
+  attempts for that file stay on the CPU path.
+- NVENC is unchanged (decode with `-hwaccel cuda`, rotate on the CPU): with no
+  NVIDIA driver loaded it could not be tested.
+
+**SVT-AV1 runs on the CPU, so its frames have to be in system memory.** It now
+decodes with VA-API (`-hwaccel vaapi`): one copy per frame back to RAM, cheaper
+than decoding on cores the encoder wants. 4% faster on the phone clip, 5-7% on
+Canon 6D H.264. ffmpeg decodes in software by itself when the GPU lacks the
+codec, and autorotate still applies.
+
+**SVT-AV1 already uses the whole CPU at phone resolutions.** Its automatic
+level of parallelism (5 on this 16-thread CPU) kept ~1070% CPU busy on the
+1080x2400 clip, i.e. all 8 physical cores plus some hyperthreading. Forcing
+`lp=6` was 5-9% *slower* at every resolution tried, and so was `-threads 16`.
+Two encodes side by side gave only 14% more throughput, which is the most the
+idle hyperthreads can add. Lower resolutions keep fewer threads busy (720p: ~680%,
+640x480: ~570%), and there two files at once do help, 1.4-1.5x (see
+VIDSHRINK_NOTES.md).
+
+**Turbo boost is off on this laptop** (`/sys/devices/system/cpu/intel_pstate/no_turbo`
+is 1), so the i7-11850H runs at its 2.5 GHz base clock instead of up to 4.8 GHz.
+SVT-AV1 and VMAF are both CPU-bound, so that setting matters more than anything
+above.
+
+## AV1 with SVT-AV1
+
+```bash
+./recompress.py --out-dir ~/Documents/Perso/phone/compressed --codec av1
+```
+
+`--codec av1` encodes with SVT-AV1 (`libsvtav1`) in software: preset 8, tune VQ.
+`--encoder` does not apply. At the same VMAF the files are usually 12-25% smaller
+than `hevc_qsv`, and preset 8 runs 2-3x faster than x265 `medium`. They play on
+Android 10+ and on any recent desktop player or browser.
+
+**`--cq` uses SVT-AV1's CRF scale (0-63), not the HEVC numbers.** The AV1 defaults
+(`--cq 46 --min-cq 36 --max-cq 54 --cq-step 4`) were placed by encoding five clips
+from this library and matching VMAF to `hevc_qsv` 24/28/32. The clips were
+Samsung phone 2400x1080, GoPro 720p60, Canon 1080p, Canon 6D 720p50 and an AVCHD
+camcorder.
+
+| SVT-AV1 CRF at equal VMAF to | phone | GoPro | Canon 1080p | Canon 6D | camcorder |
+|---|---|---|---|---|---|
+| qsv 24 (`--min-cq`) | 39 (-8%) | 37 (-17%) | 36 (-32%) | 37 (-23%) | 38 (-2%) |
+| qsv 28 (`--cq`) | 47 (-12%) | 46 (-14%) | ~51 (-43%) | 45 (-26%) | 48 (-8%) |
+| qsv 32 (`--max-cq`) | ~56 (-24%) | ~58 (-24%) | -- | ~55 (-36%) | ~63 (-46%) |
+
+The percentages are the AV1 size against the QSV file. The AV1 ladder stopped at
+CRF 48, so values marked ~ are extrapolated. Each bound was then
+rounded toward quality. An AV1 step of 4 is worth about half a QSV step of 4 in
+VMAF, so the gate lands closer to `--vmaf-target`. The phone clip scored 87.4 at
+qsv 24, the HEVC floor, and would be parked. AV1 at CRF 36 gives it 90.7.
+
+Choices worth knowing:
+
+- **Tune VQ (`-svtav1-params tune=0`), not the PSNR default.** At the same CRF
+  both give about the same size (VQ +4%) and the same VMAF, but PSNR tuning
+  smooths texture away. Detail is the mean |Laplacian| of luma, output / source,
+  the yardstick from the Android app: tune VQ kept 85% on the phone clip against
+  75% for PSNR, and 78% against 66% on the GoPro clip. VMAF does not see the
+  difference. Ringing and blocking also raise the Laplacian, so detail is only
+  read next to VMAF.
+- **Preset 8** (`--svt-preset`). Preset 6 is 4-6% smaller at the same CRF and
+  1.6-2.7x slower. Preset 10 is about 2x faster than 8 but 13-22% larger at the
+  same VMAF, which is about where `hevc_qsv` sits.
+- **No `-g`.** SVT-AV1 picks its own keyframe interval, which ffmpeg's default
+  of `-1` lets it do.
+- **No forced `hvc1`-style tag.** The MP4 sample entry is `av01`. The metadata
+  graft and verification are the same as for HEVC.
+- **A reviewed decision is per codec.** A cq chosen in `--review` for an HEVC
+  attempt is meaningless on the AV1 scale. If the next run uses the other codec,
+  that file is re-run with the gates instead of being forced to that number.
+
 ## Requirements
 
 `ffmpeg`, `ffprobe`, `exiftool` (`sudo dnf install perl-Image-ExifTool`),
@@ -354,8 +458,219 @@ Only files whose dates are actually zero are touched, and only the fixed-width
 time fields inside `moov` are written — nothing is remuxed, no byte moves, and
 frame hashes are unchanged. Re-running is a no-op.
 
+## gif2video.py — GIFs to video, straight on the phone
+
+Same find → convert → replace shape as `recompress.py` (and it imports its
+helpers), aimed at animated GIFs: 256-colour, frame-by-frame lossless, routinely
+5–25 MB for a few seconds. As video they come out **10–50× smaller**. The
+codec choice and quality defaults were measured, not guessed; see
+**[GIF_NOTES.md](GIF_NOTES.md)**.
+
+```bash
+adb devices                                              # phone there?
+./gif2video.py --adb --dry-run --limit 10                # convert 10 into temp, report, touch nothing
+./gif2video.py --adb --limit 3 --backup-dir ~/gif-originals          # trial, keep the GIFs
+./gif2video.py --adb --backup-dir ~/gif-originals 2>&1 | tee ~/gif2video.log
+
+./gif2video.py --root ~/Documents/Perso/phone/sd --push  # local mirror + phone, recompress.py style
+```
+
+`--adb` needs no local mirror: it scans internal storage **and** every SD card
+(`/storage/XXXX-XXXX`), or just the `--remote-root` dirs you name. There is no
+ffmpeg on the phone, so "direct" means each GIF is pulled to a temp file,
+encoded on the laptop, and pushed back. That per-file staging is the safety
+mechanism, not overhead:
+
+```
+pull -a  -> byte count checked against the phone's stat
+inspect  -> magic bytes (an animated WebP named .gif is in the SD mirror),
+            frame count (stills skipped), any alpha < 255 (transparency)
+encode   -> --fps (default 20), CRF, capped at --max-bitrate (default 1500k)
+verify   -> decodes cleanly, geometry and duration match, >= --min-saving smaller
+push     -> to a dot-prefixed temp beside the target (MediaProvider ignores dotfiles)
+         -> byte count checked, `touch -d @epoch`, rename to final name, size re-checked
+delete   -> the GIF, only now; then scan_file both paths so the Gallery updates
+```
+
+Any failure before the delete leaves the phone exactly as it was.
+
+**`--max-bitrate` is a ceiling, not a target.** Most GIFs are short, small and
+flat; an encoder told to spend 1500 kbps on them will do it, producing files
+5–10× bigger than needed (measured: see GIF_NOTES.md). CRF lets easy clips come
+out tiny, and the cap only bites on large, busy ones; the run says
+`held down by --max-bitrate` when it does.
+
+**Dates.** GIFs have no capture date, so MediaStore files them by mtime. The
+video gets the GIF's mtime both as its file mtime and as MP4 `creation_time`
+(what MediaStore reads for video), so it stays at the same spot in the Gallery.
+
+**Left alone, and reported:**
+
+| case | why | logged? |
+|---|---|---|
+| transparent pixels | video has no alpha; `--transparency black\|white` flattens | no: the choice can change |
+| same-name `.mp4/.webm/.mkv/.mov` beside it | almost certainly converted already (`convert_gif_webm.sh` kept GIFs) | no: settle by hand |
+| still image (1 frame) | not an animation | yes |
+| not really a GIF | e.g. animated WebP, which this ffmpeg cannot decode | yes |
+| under `--min-saving` | not worth it | yes |
+
+`Android/` (app-private data, WhatsApp/Telegram media, Samsung's trash) and
+dot-directories are never scanned: apps reference those files by path.
+
+Behaviour change to know: a video does not auto-loop in the Gallery the way a
+GIF does.
+
+The log is `processed_gifs_<serial>.log` in `~/Documents/Perso/phone` for
+`--adb`, `<root>/processed_gifs.log` otherwise. `--serial` picks a phone when
+several are attached.
+
+**Two GIFs at once** (`--parallel 2`, the default). One GIF cannot keep the CPU
+busy: decoding a GIF is single-threaded, and small frames give the encoder few
+rows to spread across threads. On 8 test GIFs, two at once took the run from
+63.4 s to 34.5 s with HEVC and from 30.5 s to 16.7 s with AV1 (1.8x), with
+identical outputs. Each GIF's report prints as one block when that GIF is
+done. Replacing is still done one GIF at a time, so `a.gif` and `a.GIF` cannot
+both claim `a.mp4`. After Ctrl-C, nothing more is replaced: the GIFs in
+progress are left alone, are not logged, and are redone next run.
+`--parallel 1` gives the old one-at-a-time run, with output as it happens.
+
+## vidshrink — recompress old videos on the PC, with a wizard
+
+For folders of old camera and phone footage on the PC: Canon MOV, PowerShot
+Motion-JPEG AVI, camcorder MTS/MPG, Xvid/DivX AVI, H.263 3GP, WMV, old H.264.
+Converts to **H.265**, **AV1** (MP4 or WebM) or **VP9 WebM**. Every file is
+staged and reviewed before anything is replaced. The defaults were measured
+on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
+
+```bash
+./vidshrink_gui.py                         # the wizard
+```
+
+1. **Source**: pick a folder and decide **which files to examine**:
+   subfolders or not, which file types (all 28 video extensions by default,
+   or "camera & phone only"), and a size below which files are skipped
+   (default 1 MB). Hidden files and folders, including vidshrink's own
+   `.vidshrink` staging, are always skipped.
+2. **Analyse**: every examined file is opened with ffprobe and counts only if
+   it holds a real video stream, whatever its extension. The page states the
+   criteria and accounts for **every** file:
+   - how many videos were found;
+   - how many were rejected, and why: not media, no video stream, too short,
+     or could not be read;
+   - how many were not examined: too small, other type, hidden.
+
+   Files that fail to read (a busy USB disk or phone mount) are retried once,
+   slowly, and are listed with the error if they still fail, never dropped
+   silently. That was why results used to vary from run to run.
+3. **Select**: filters on the left decide which videos are **listed**:
+   minimum size, video codecs (HEVC/AV1/VP9 start unticked), file types, and
+   text in the name. A sentence above the table says exactly what is shown,
+   e.g. "Listing 57 of 398 analysed videos: at least 20 MB · codec h264,
+   mjpeg · any file type", and how much is ticked. Every listed video is in
+   the batch unless you untick it; manual unticks survive filter changes.
+4. **Format**: H.265 / AV1 (SVT-AV1) / AV1 WebM / VP9 WebM; software or
+   hardware encoder (only those that actually work on this machine are
+   listed); quality High/Balanced/Small or a custom number; speed; optional
+   downscale; **files at once** (Automatic = 2, except 1 on NVENC).
+5. **Encode**: progress per file and per batch, with ETA. Two files encode
+   at once by default: about 1.4-1.5x faster on a whole batch, on the CPU
+   and on the Intel GPU (numbers in VIDSHRINK_NOTES.md).
+   - **Pause** freezes every running ffmpeg instantly.
+   - **Stop**, or closing the app, keeps every finished file; only the files
+     in progress start over.
+   - A batch can be continued days later from the **Batches** page.
+   - If a file shrinks less than 20%, it is retried automatically with
+     stronger compression (twice at most).
+   - **Change format…** (or **Stop and change format…** while encoding) goes
+     back to step 4 with the batch's settings filled in. Remaining files get
+     the new settings. Files already encoded either keep their output (each
+     remembers its own format, so a batch can end up part `.mp4`, part
+     `.webm`) or are encoded again; you choose when saving.
+6. **Review**: original vs new, side by side.
+   - Table: size, saving, VMAF, codec.
+   - Frame previews at any position, zoomable to 100–400% on the centre to
+     compare detail. **Play** opens either file in your player.
+   - Decide per file, or for a selection (keys `O`/`S`/`B`/`U`):
+     **keep original**, **keep smaller**, **keep both**.
+   - **Apply** shows a summary, then does it. Replaced originals go to the
+     **Recycle Bin** (or are deleted permanently if you choose so).
+
+What "apply" does on disk:
+
+| decision | result |
+|---|---|
+| keep original | the new file is discarded |
+| keep smaller | whichever is smaller, decided at apply time |
+| keep new (via keep smaller) | `clip.mp4` replaces `clip.AVI` in the same folder; the AVI goes to the recycle bin |
+| keep both | new file saved beside it as `clip.hevc.mp4` |
+
+Until then, encoded files wait in a hidden `.vidshrink/<batch>/` folder inside
+the source folder: same drive, so the final move is instant. If the recycle
+bin can't be used (network share), the original and the new file are left
+exactly as they were and the error says so.
+
+Kept along the way: capture date (`creation_time`, from the source or exiftool,
+else mtime), file mtime, Canon vendor metadata and timecode, every audio track
+(PCM → AAC; small lossy tracks are never inflated). Interlaced footage is
+deinterlaced; full-range camera video is converted to TV range properly
+(ffmpeg 8 does not do it by itself).
+
+The same batches are scriptable, and are shared with the GUI:
+
+```bash
+./vidshrink.py scan ~/Videos/Canon                      # what is there
+./vidshrink.py encoders                                 # which encoders work here
+./vidshrink.py new ~/Videos/Canon --min-size 50M --target av1 --run
+./vidshrink.py list
+./vidshrink.py run <batch>                              # resume; Ctrl-C stops cleanly
+./vidshrink.py run <batch> --parallel 1                 # one file at a time this run
+./vidshrink.py review <batch>                           # o/s/b per file, p plays
+./vidshrink.py review <batch> --all keep-smaller
+./vidshrink.py apply <batch>                            # --delete to skip the recycle bin
+```
+
+A batch can only be encoded by one process at a time (a lock file holds the
+PID). The GUI and CLI refuse to touch a batch another process is encoding.
+
+**Which format?** At equal quality on this footage, AV1 came out ~30% smaller
+than H.265 and encoded faster, but needs a recent player (Android 10+, VLC,
+browsers). H.265 plays nearly everywhere. Windows' own player needs the
+"HEVC Video Extensions" from the Store, and VLC doesn't. QuickSync H.265 is
+5–10× faster than software for 0–10% more size. VP9 came last on every count.
+
+### Requirements
+
+- **Linux (Fedora)**:
+
+  ```bash
+  sudo dnf install ffmpeg python3-pyqt6 python3-psutil python3-send2trash perl-Image-ExifTool
+  ```
+
+  The ffmpeg build needs libx265 and libsvtav1 (RPM Fusion's `ffmpeg`).
+  PySide6 works instead of PyQt6.
+- **Windows**:
+
+  ```powershell
+  winget install Gyan.FFmpeg
+  py -m pip install PyQt6 psutil send2trash
+  py vidshrink_gui.py
+  ```
+
+  If ffmpeg isn't on `PATH`, the wizard asks for its folder and remembers it,
+  or set `VIDSHRINK_FFMPEG_DIR`.
+- exiftool is optional: it only improves capture dates for AVCHD and AVI.
+  psutil and send2trash are optional too. Without psutil, pause falls back to
+  OS signals. Without send2trash, the GUI uses Qt's recycle bin, while the CLI
+  says up front that it will delete permanently.
+- Batches are stored in `%APPDATA%\vidshrink\jobs` or
+  `~/.local/share/vidshrink/jobs`.
+
 ## Files
 
+- `vidshrink_gui.py` — PyQt6/PySide6 wizard: select → encode (pause/resume) → review → apply
+- `vidshrink.py` — the same batches from the command line
+- `vidshrink_core.py` — probing, encoder detection, batch jobs, runner, apply logic (no GUI code)
+- `gif2video.py` — GIF → video converter, local or directly on the phone over adb
 - `recompress.py` — CLI and pipeline
 - `mp4meta.py` — MP4 box parser, udta graft with chunk-offset fixup, timestamp restore
 - `metaverify.py` — exiftool extraction, tag diff policy, structural invariants

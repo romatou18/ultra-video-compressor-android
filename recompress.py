@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Recompress phone videos to HEVC with hardware acceleration, without losing
-container metadata.
+Recompress phone videos to HEVC (hardware accelerated) or AV1 (SVT-AV1), without
+losing container metadata.
 
 Replaces recompress_mp4.sh. Per file the pipeline is:
 
     extract  -> sidecar JSON + raw vendor atoms
-    encode   -> ffmpeg (nvenc / qsv / vaapi / libx265)
+    encode   -> ffmpeg (HEVC: nvenc / qsv / vaapi / libx265; AV1: libsvtav1)
     reapply  -> graft vendor udta atoms ffmpeg cannot re-emit
     verify   -> exiftool tag diff + structural invariants
     commit   -> only if verification passed
@@ -34,9 +34,56 @@ import metaverify
 # ---------------------------------------------------------------- encoders
 
 class Encoder:
-    def __init__(self, name, label, input_args, video_args):
+    def __init__(self, name, label, input_args, video_args, tag="hvc1", fallback=None):
         self.name, self.label = name, label
         self.input_args, self.video_args = input_args, video_args
+        self.tag = tag              # MP4 sample-entry tag to force, or None
+        self.fallback = fallback    # same encoder fed from a CPU decode, tried if this fails
+        self.fell_back = False      # set by encode() when it had to use the fallback
+
+
+VAAPI_DEVICE = "/dev/dri/renderD128"
+
+
+def display_transpose(probe):
+    """The rotation ffmpeg's autorotate would bake in, as a GPU transpose direction:
+    "" (upright), "clock", "cclock" or "reversal".
+
+    None for anything a GPU transpose cannot reproduce -- a mirrored display matrix,
+    an angle that is not a multiple of 90 -- and for no video stream at all. Those
+    stay on the CPU path, where autorotate handles every case. This matters: with
+    frames in video memory ffmpeg skips autorotate SILENTLY, and the output comes
+    out sideways with the rotation tag gone (measured on a Samsung clip).
+    """
+    st = next((x for x in probe.get("streams", []) if x.get("codec_type") == "video"), None)
+    if st is None:
+        return None
+    sd = next((d for d in st.get("side_data_list") or []
+               if d.get("side_data_type") == "Display Matrix"), None)
+    if not sd:
+        return ""
+    try:
+        m = [int(v) for row in (sd.get("displaymatrix") or "").strip().splitlines()
+             for v in row.partition(":")[2].split()]
+        rot = round(float(sd.get("rotation", 0))) % 360
+    except ValueError:
+        return None
+    if len(m) == 9 and m[0] * m[4] - m[1] * m[3] < 0:
+        return None                                   # mirrored
+    return {0: "", 270: "clock", 90: "cclock", 180: "reversal"}.get(rot)
+
+
+# Quality-search bounds on each codec's OWN scale (lower = better quality).
+# HEVC: the hand-verified band on this library (README). AV1: SVT-AV1 CRF (preset 8,
+# tune VQ), matched to hevc_qsv 24/28/32 at equal VMAF on phone, GoPro, Canon and
+# camcorder footage (~37/47/56), then rounded toward quality. One AV1 step of 4 is
+# about half a QSV step of 4, so the VMAF gate lands closer to its target. See
+# "AV1 with SVT-AV1" in the README for the measurements.
+QUALITY_DEFAULTS = {
+    "hevc": {"cq": 28, "min_cq": 24, "max_cq": 32, "cq_step": 4},
+    "av1":  {"cq": 46, "min_cq": 36, "max_cq": 54, "cq_step": 4},
+}
+SVT_PRESET = 8
 
 
 def _ffmpeg_ok(args):
@@ -51,7 +98,42 @@ def _smoke(codec, extra_in=(), extra_out=()):
                        "-c:v", codec, *extra_out, "-f", "null", "-"])
 
 
-def build_encoder(name, cq, ten_bit):
+def build_encoder(name, cq, ten_bit, svt_preset=SVT_PRESET, gpu=None):
+    """gpu: display_transpose() of the source to let the video stay on the GPU
+    between decoder and encoder, or None for the CPU-decode path. Every GPU
+    variant carries its CPU-decode twin as .fallback.
+
+    Measured on a 20 s 1080x2400 Samsung clip (i7-11850H, UHD 750, turbo off):
+      hevc_qsv   CPU decode+rotate, upload   14.8 s  212% CPU
+                 all on the GPU              14.6 s   16% CPU
+      hevc_vaapi CPU decode, hwupload        11.8 s  236% CPU
+                 all on the GPU              11.7 s   17% CPU
+      libsvtav1  CPU decode                  19.1 s
+                 VA-API decode               18.4 s  (frees CPU for the encoder)
+    The hardware encoder sets the pace, so the GPU pipeline does not shorten the
+    encode; it stops spending two CPU cores on decoding and copying frames.
+    """
+    if name == "svt":
+        # tune=0 is SVT's visual-quality tuning. The default (PSNR) is the one that
+        # rewards smoothing; androidVideo measured VQ keeping more local contrast at
+        # the same size, and so did the calibration here (README).
+        # No lp=: SVT's automatic level of parallelism (5 on 16 threads) already
+        # keeps all 8 physical cores busy at 1080p; lp=6 measured 5-9% SLOWER.
+        pix = "yuv420p10le" if ten_bit else "yuv420p"
+        label = f"SVT-AV1 (libsvtav1 preset {svt_preset}, tune VQ)"
+        args = ["-c:v", "libsvtav1", "-preset", str(svt_preset), "-crf", str(cq),
+                "-svtav1-params", "tune=0", "-pix_fmt", pix]
+        cpu = Encoder("svt", label, [], args, tag=None)
+        if gpu is None or not _vaapi_ok():
+            return cpu
+        # The encoder runs on the CPU, so frames must come back to system memory:
+        # one copy per frame, cheaper than decoding them on cores SVT wants. ffmpeg
+        # falls back to software decoding by itself for a codec the GPU lacks, and
+        # autorotate still applies because the frames arrive in system memory.
+        return Encoder("svt", label + ", VA-API decode",
+                       ["-hwaccel", "vaapi", "-hwaccel_device", VAAPI_DEVICE],
+                       args, tag=None, fallback=cpu)
+
     if name == "nvenc":
         pix = "p010le" if ten_bit else "yuv420p"
         out = ["-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "hq",
@@ -72,15 +154,30 @@ def build_encoder(name, cq, ten_bit):
         # default --cq 24 became gq20 and inflated every file it touched. --cq now
         # maps straight through on every encoder: it is the encoder's own quality
         # number, and the caller chooses it.
-        return Encoder("qsv", "Intel QuickSync (hevc_qsv)", [],
-                       ["-c:v", "hevc_qsv", "-preset", "slow",
-                        "-global_quality", str(cq)])
+        args = ["-c:v", "hevc_qsv", "-preset", "slow", "-global_quality", str(cq)]
+        cpu = Encoder("qsv", "Intel QuickSync (hevc_qsv)", [], args)
+        if gpu is None:
+            return cpu
+        # Zero-copy: QSV decode -> vpp_qsv rotate -> hevc_qsv, all in video memory.
+        # 10-bit stays P010 end to end; full range stays full range (verified).
+        return Encoder("qsv", "Intel QuickSync (hevc_qsv), decode + rotate + encode on the GPU",
+                       ["-noautorotate", "-hwaccel", "qsv", "-hwaccel_output_format", "qsv"],
+                       (["-vf", f"vpp_qsv=transpose={gpu}"] if gpu else []) + args,
+                       fallback=cpu)
 
     if name == "vaapi":
-        return Encoder("vaapi", "VA-API (hevc_vaapi)",
-                       ["-vaapi_device", "/dev/dri/renderD128"],
-                       ["-vf", "format=nv12,hwupload", "-c:v", "hevc_vaapi",
-                        "-rc_mode", "CQP", "-global_quality", str(cq)])
+        args = ["-c:v", "hevc_vaapi", "-rc_mode", "CQP", "-global_quality", str(cq)]
+        cpu = Encoder("vaapi", "VA-API (hevc_vaapi)", ["-vaapi_device", VAAPI_DEVICE],
+                      ["-vf", "format=nv12,hwupload"] + args)
+        if gpu is None:
+            return cpu
+        # Zero-copy as above. Unlike the hwupload path (nv12, 8-bit), a 10-bit
+        # source stays P010 and is encoded Main 10.
+        return Encoder("vaapi", "VA-API (hevc_vaapi), decode + rotate + encode on the GPU",
+                       ["-noautorotate", "-hwaccel", "vaapi", "-hwaccel_device", VAAPI_DEVICE,
+                        "-hwaccel_output_format", "vaapi"],
+                       (["-vf", f"transpose_vaapi=dir={gpu}"] if gpu else []) + args,
+                       fallback=cpu)
 
     pix = "yuv420p10le" if ten_bit else "yuv420p"
     return Encoder("cpu", "CPU software (libx265)", [],
@@ -88,8 +185,27 @@ def build_encoder(name, cq, ten_bit):
                     "-pix_fmt", pix])
 
 
-def detect_encoder(preferred, cq):
+_vaapi_cache = []
+
+
+def _vaapi_ok():
+    """VA-API usable at all (device + a working driver). Per-codec decode support is
+    not probed: ffmpeg decodes in software when the GPU lacks the codec."""
+    if not _vaapi_cache:
+        _vaapi_cache.append(_probe("vaapi"))
+    return _vaapi_cache[0]
+
+
+def detect_encoder(preferred, cq, codec="hevc"):
     """Return the first working encoder, honouring an explicit preference."""
+    if codec == "av1":
+        # SVT-AV1 is software-only; the hardware choices below are HEVC encoders.
+        if preferred not in ("auto", "cpu"):
+            raise SystemExit("--codec av1 always uses SVT-AV1 (software); "
+                             "--encoder only picks the HEVC encoder")
+        if not _smoke("libsvtav1", extra_out=["-preset", "12"]):
+            raise SystemExit("this ffmpeg has no working libsvtav1 encoder")
+        return "svt"
     if preferred != "auto":
         if preferred != "cpu" and not _probe(preferred):
             raise SystemExit(f"encoder {preferred!r} requested but not usable on this machine")
@@ -220,7 +336,21 @@ def stream_plan(probe):
 
 
 def encode(src, dst, enc, audio_bitrate, maps, timecode=None, suppress_location=False):
-    """Run ffmpeg. Returns (ok, stderr). Retries once without extra streams."""
+    """Run ffmpeg. Returns (ok, stderr). A GPU pipeline that fails (a codec or
+    profile the GPU cannot decode, a driver hiccup) is retried with the encoder's
+    CPU-decode twin, and enc.fell_back records it so later attempts skip the GPU."""
+    ok, err = _encode(src, dst, enc, audio_bitrate, maps, timecode, suppress_location)
+    if not ok and enc.fallback is not None:
+        last = err.splitlines()[-1] if err else "?"
+        print(f"  -> [NOTE] GPU pipeline failed ({last[:120]}); retrying with CPU decode")
+        enc.fell_back = True
+        ok, err = _encode(src, dst, enc.fallback, audio_bitrate, maps, timecode,
+                          suppress_location)
+    return ok, err
+
+
+def _encode(src, dst, enc, audio_bitrate, maps, timecode=None, suppress_location=False):
+    """One ffmpeg run. Retries once without extra streams."""
     meta = ["-map_metadata", "0",
             "-map_metadata:s:v", "0:s:v",
             "-map_metadata:s:a", "0:s:a",
@@ -236,12 +366,12 @@ def encode(src, dst, enc, audio_bitrate, maps, timecode=None, suppress_location=
            *enc.input_args, "-i", src,
            *maps, *enc.video_args,
            "-c:a", "aac", "-b:a", audio_bitrate,
-           "-tag:v", "hvc1", *meta, dst]
+           *(["-tag:v", enc.tag] if enc.tag else []), *meta, dst]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0 and "-c:d" in maps:
         # A data stream the container will not take; drop them and retry.
         base = ["-map", "0:v:0", "-map", "0:a?"]
-        return encode(src, dst, enc, audio_bitrate, base, timecode, suppress_location)
+        return _encode(src, dst, enc, audio_bitrate, base, timecode, suppress_location)
     return r.returncode == 0, r.stderr.strip()
 
 
@@ -445,7 +575,7 @@ def save_queue(path, q):
 def queue_file(args, rel, reason, detail):
     q = load_queue(args.review_queue)
     prev = q.get(rel, {})
-    q[rel] = {"reason": reason, "status": "pending",
+    q[rel] = {"reason": reason, "status": "pending", "codec": args.codec,
               "queued_at": time.strftime("%Y-%m-%d %H:%M:%S"),
               "decision": prev.get("decision"), **detail}
     save_queue(args.review_queue, q)
@@ -470,6 +600,7 @@ def review(args):
               + ("(cannot hit the size target)" if e["reason"] == "saving"
                  else "(cannot hit the quality target)"))
         print(f"   original    : {human(e['orig_size'])}")
+        print(f"   codec       : {e.get('codec', 'hevc')} (cq numbers are on its scale)")
         best = e.get("best_vmaf")
         print(f"   best attempt: cq{e['best_cq']}  {human(e['best_size'])}"
               f"  -{e['saving_pct']:.0f}%" + (f"  VMAF {best}" if best else ""))
@@ -493,7 +624,8 @@ def review(args):
                 break
             if c == "a":
                 q[rel].update(status="decided",
-                              decision={"action": "accept", "cq": e["best_cq"]})
+                              decision={"action": "accept", "cq": e["best_cq"],
+                                        "codec": e.get("codec", "hevc")})
                 print(f"   -> will commit the cq{e['best_cq']} encode as-is")
                 break
             digits = "".join(ch for ch in ans if ch.isdigit())
@@ -501,7 +633,8 @@ def review(args):
                 print("   retry needs a cq, e.g. 'r26'")
                 continue
             q[rel].update(status="decided",
-                          decision={"action": "retry", "cq": int(digits)})
+                          decision={"action": "retry", "cq": int(digits),
+                                    "codec": e.get("codec", "hevc")})
             print(f"   -> will re-encode at cq{digits}, gates still applied")
             break
         save_queue(args.review_queue, q)
@@ -533,7 +666,10 @@ def process(src, rel, args, enc_name, stats, log_fh, override=None):
         return
 
     orig_size = os.path.getsize(src)
-    label = build_encoder(enc_name, args.cq, False).label
+    # GPU pipeline (or hardware decode for SVT-AV1) unless the rotation is one only
+    # autorotate can do; dropped for the rest of this file if it ever fails.
+    gpu = [display_transpose(probe)]
+    label = build_encoder(enc_name, args.cq, False, args.svt_preset, gpu[0]).label
     print(f"  -> {bitrate/1e6:.1f} Mbps, {human(orig_size)} -- encoding with {label}")
 
     if args.dry_run:
@@ -572,9 +708,12 @@ def process(src, rel, args, enc_name, stats, log_fh, override=None):
         if forced:
             cq_try = forced
         while True:
-            enc = build_encoder(enc_name, cq_try, source_is_ten_bit(probe))
+            enc = build_encoder(enc_name, cq_try, source_is_ten_bit(probe), args.svt_preset,
+                                gpu[0])
             ok, err = encode(src, tmp, enc, args.audio_bitrate, maps, timecode,
                              suppress_location=bool(src_atoms & mp4meta.GPS_ATOMS))
+            if enc.fell_back:
+                gpu[0] = None
             if not ok:
                 print(f"  -> [ERROR] encode failed: {err.splitlines()[-1] if err else '?'}")
                 stats["failed"] += 1
@@ -624,9 +763,12 @@ def process(src, rel, args, enc_name, stats, log_fh, override=None):
                 back = max(cq_try - args.cq_step, args.min_cq)
                 print(f"  -> VMAF {score:.2f} < {args.vmaf_target:g} at cq{cq_try}"
                       f" -- re-encoding at cq{back}")
-                enc = build_encoder(enc_name, back, source_is_ten_bit(probe))
+                enc = build_encoder(enc_name, back, source_is_ten_bit(probe), args.svt_preset,
+                                    gpu[0])
                 ok, err = encode(src, tmp, enc, args.audio_bitrate, maps, timecode,
                                  suppress_location=bool(src_atoms & mp4meta.GPS_ATOMS))
+                if enc.fell_back:
+                    gpu[0] = None
                 if not ok or not decodes_cleanly(tmp):
                     print(f"  -> [ERROR] re-encode at cq{back} failed")
                     stats["failed"] += 1
@@ -877,7 +1019,7 @@ def main():
     p = argparse.ArgumentParser(
         prog="recompress.py",
         description=(
-            "Recompress phone video to HEVC without losing container metadata.\n"
+            "Recompress phone video to HEVC or AV1 without losing container metadata.\n"
             "Size drives the search, measured VMAF vetoes it, and anything that cannot\n"
             "satisfy both is parked for you to decide on later."),
         epilog=EPILOG, formatter_class=_Fmt)
@@ -909,16 +1051,21 @@ def main():
     g.add_argument("--no-bitrate-scaling", action="store_true",
                    help="treat --min-bitrate as one flat bar at every resolution")
 
-    g = p.add_argument_group("quality search (lower cq = better quality)")
-    g.add_argument("--cq", type=int, default=28,
-                   help="where the search STARTS")
-    g.add_argument("--max-cq", type=int, default=32,
-                   help="most compression allowed while chasing --min-saving; "
-                        "must be >= --cq")
-    g.add_argument("--min-cq", type=int, default=24,
-                   help="best quality the VMAF gate may back off to; must be <= --cq")
-    g.add_argument("--cq-step", type=int, default=4,
-                   help="step size when escalating or backing off")
+    qd = QUALITY_DEFAULTS
+    g = p.add_argument_group("quality search (lower cq = better quality; each codec has "
+                             "its own scale, so defaults depend on --codec)")
+    g.add_argument("--cq", type=int,
+                   help=f"where the search STARTS (default hevc {qd['hevc']['cq']}, "
+                        f"av1 {qd['av1']['cq']})")
+    g.add_argument("--max-cq", type=int,
+                   help="most compression allowed while chasing --min-saving; must be >= "
+                        f"--cq (default hevc {qd['hevc']['max_cq']}, av1 {qd['av1']['max_cq']})")
+    g.add_argument("--min-cq", type=int,
+                   help="best quality the VMAF gate may back off to; must be <= --cq "
+                        f"(default hevc {qd['hevc']['min_cq']}, av1 {qd['av1']['min_cq']})")
+    g.add_argument("--cq-step", type=int,
+                   help="step size when escalating or backing off "
+                        f"(default hevc {qd['hevc']['cq_step']}, av1 {qd['av1']['cq_step']})")
     g.add_argument("--min-saving", type=float, default=25.0,
                    help="percent smaller the output must be to be worth keeping")
 
@@ -952,10 +1099,17 @@ def main():
                         "(default <out-dir or root>/review_queue.json)")
 
     g = p.add_argument_group("encoding")
+    g.add_argument("--codec", default="hevc", choices=["hevc", "av1"],
+                   help="hevc: hardware accelerated, plays everywhere. av1: SVT-AV1 in "
+                        "software, smaller at the same quality, needs Android 10+ / a "
+                        "recent player")
     g.add_argument("--encoder", default="auto",
                    choices=["auto", "nvenc", "qsv", "vaapi", "cpu"],
-                   help="auto probes nvenc -> qsv -> vaapi -> cpu, proving each by "
-                        "actually encoding a frame")
+                   help="HEVC only: auto probes nvenc -> qsv -> vaapi -> cpu, proving each "
+                        "by actually encoding a frame")
+    g.add_argument("--svt-preset", type=int, default=SVT_PRESET,
+                   help="AV1 only: SVT-AV1 speed preset, 0 (slowest) to 13; lower is "
+                        "slightly smaller and much slower")
     g.add_argument("--audio-bitrate", default="192k", help="AAC target bitrate")
 
     g = p.add_argument_group("pushing to the phone")
@@ -973,6 +1127,9 @@ def main():
                    help="commit even when verification reports lost tags")
 
     args = p.parse_args()
+    for k, v in QUALITY_DEFAULTS[args.codec].items():
+        if getattr(args, k) is None:
+            setattr(args, k, v)
 
     # Progress must stay readable when redirected to a log file.
     sys.stdout.reconfigure(line_buffering=True)
@@ -1008,9 +1165,10 @@ def main():
 
     print("=" * 60)
     args.vmaf_on = vmaf_available(args)
-    enc_name = detect_encoder(args.encoder, args.cq)
-    print(f" Encoder: {build_encoder(enc_name, args.cq, False).label}")
-    if enc_name != "nvenc" and args.encoder == "auto":
+    enc_name = detect_encoder(args.encoder, args.cq, args.codec)
+    head = build_encoder(enc_name, args.cq, False, args.svt_preset, gpu="")
+    print(f" Encoder: {head.label}" + (" (CPU decode as fallback)" if head.fallback else ""))
+    if args.codec == "hevc" and enc_name != "nvenc" and args.encoder == "auto":
         print(" (NVENC unavailable -- see README for the Secure Boot / MOK step)")
     print(f" Library: {args.root}")
     mode = ("IN-PLACE (originals replaced)" if args.in_place
@@ -1078,6 +1236,13 @@ def main():
             if entry.get("status") != "decided":
                 continue          # parked; the batch moves on without blocking
             override = entry.get("decision") or {}
+            if override.get("cq") is not None and \
+                    override.get("codec", entry.get("codec", "hevc")) != args.codec:
+                # A cq chosen on the other codec's scale means nothing here: search afresh.
+                print(f"\n[reviewed] {rel}\n  -> decision was for "
+                      f"{override.get('codec', entry.get('codec', 'hevc'))}, not {args.codec};"
+                      f" running the normal search instead")
+                override = {"action": "rerun"}
             if override.get("action") == "keep":
                 print(f"\n[reviewed] {rel}\n  -> keeping the original, never recompress")
                 log_fh.write(rel + "\n"); log_fh.flush()
@@ -1088,7 +1253,9 @@ def main():
         n += 1
         if args.limit and n > args.limit:
             break
-        tag = f" [reviewed: {override.get('action')} cq{override.get('cq')}]" if override else ""
+        tag = (f" [reviewed: {override.get('action')}"
+               + (f" cq{override['cq']}" if override.get("cq") is not None else "") + "]"
+               if override else "")
         print(f"\n[{n}] {rel}{tag}")
         try:
             process(full, rel, args, enc_name, stats, log_fh, override)

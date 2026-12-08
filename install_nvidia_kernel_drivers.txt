@@ -1,0 +1,25 @@
+1. Kernel: remove the broken 7.1.13, install the complete 7.3.7
+sudo dnf remove kernel-core-7.1.13-200.fc44 kernel-modules-core-7.1.13-200.fc44 kernel-devel-7.1.13-200.fc44
+sudo dnf install kernel-7.3.7-200.fc44 kernel-modules-extra-7.3.7-200.fc44 kernel-devel-7.3.7-200.fc44
+That leaves 6.19.14, 7.0.12 and 7.3.7, so dnf won't remove a working kernel on its own.
+
+2. Driver, built and signed for 7.3.7
+sudo dnf install akmod-nvidia xorg-x11-drv-nvidia-cuda
+sudo akmods --force --kernels 7.3.7-200.fc44.x86_64
+modinfo -k 7.3.7-200.fc44.x86_64 -F version nvidia     # expect 620.73.04
+sudo grubby --default-kernel                           # expect /boot/vmlinuz-7.3.7-200.fc44.x86_64
+During the install, akmods will fail to build for the running 6.19.14 because it has no kernel-devel. That's expected; the explicit build for 7.3.7 is the one that matters.
+
+3. Secure Boot: enroll the signing key
+sudo mokutil --import /etc/pki/akmods/certs/public_key.der
+It asks you to make up a one-time password and type it twice. On the next boot a blue MOK Manager screen appears: Enroll MOK → Continue → Yes → password → Reboot. Don't let it time out, or the enrollment is lost.
+
+Don't reboot yet. The background agent adding two-at-once encoding to vidshrink is still running encode tests, and a reboot would kill it. I'll tell you when it's done.
+
+After the reboot, check with uname -r (expect 7.3.7), nvidia-smi (should list the RTX A3000) and ls /dev/nvidia*. Then I'll test NVENC in both tools; that encode path has never run on real hardware yet.
+
+If anything goes wrong, /var/backups/pre-nvidia-20261208/RESTORE.md has the rollback steps:
+
+- Level 1: remove the driver packages.
+- Level 2: revert / to snapshot #129 and restore /boot.
+- Level 3: swap the root subvolume from a live USB if the system won't boot.
