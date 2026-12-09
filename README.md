@@ -535,7 +535,7 @@ mechanism, not overhead:
 pull -a  -> byte count checked against the phone's stat
 inspect  -> magic bytes (an animated WebP named .gif is in the SD mirror),
             frame count (stills skipped), any alpha < 255 (transparency)
-encode   -> --fps (default 20), CRF, capped at --max-bitrate (default 1500k)
+encode   -> --fps (default 20), CRF; no bitrate cap unless --max-bitrate
 verify   -> decodes cleanly, geometry and duration match, >= --min-saving smaller
 push     -> to a dot-prefixed temp beside the target (MediaProvider ignores dotfiles)
          -> byte count checked, `touch -d @epoch`, rename to final name, size re-checked
@@ -544,11 +544,14 @@ delete   -> the GIF, only now; then scan_file both paths so the Gallery updates
 
 Any failure before the delete leaves the phone exactly as it was.
 
-**`--max-bitrate` is a ceiling, not a target.** Most GIFs are short, small and
+**Quality decides the size, not a bitrate.** Most GIFs are short, small and
 flat; an encoder told to spend 1500 kbps on them will do it, producing files
 5–10× bigger than needed (measured: see GIF_NOTES.md). CRF lets easy clips come
-out tiny, and the cap only bites on large, busy ones; the run says
-`held down by --max-bitrate` when it does.
+out tiny and gives big, busy ones what they need to look the same. There is no
+bitrate cap by default: a cap only ever bites on those big, busy GIFs, and
+there it costs sharpness (a 716×1080 noisy GIF held to 1500 kbps scored VMAF
+71–79). `--max-bitrate 3M` sets one if you want it; the run then says
+`held down by --max-bitrate` when it bites.
 
 **Dates.** GIFs have no capture date, so MediaStore files them by mtime. The
 video gets the GIF's mtime both as its file mtime and as MP4 `creation_time`
@@ -621,9 +624,28 @@ on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
 4. **Format**: H.265 / AV1 (SVT-AV1) / AV1 WebM / VP9 WebM; software or
    hardware encoder (only those that actually work on this machine are
    listed); quality High/Balanced/Small or a custom number; speed; optional
-   downscale; **files at once** (Automatic = 2); **CPU threads**: how many
-   logical CPUs the whole batch may use (Automatic = all but two, 14 of 16
-   here), at low priority, so the computer stays usable during a long batch.
+   downscale (**Resolution**, see below); **Retry if saving under … kept
+   only at VMAF ≥** (see step 5); **files at once** (Automatic = 2); **CPU
+   threads**: how many logical CPUs the whole batch may use (Automatic = all
+   but two, 14 of 16 here), at low priority, so the computer stays usable
+   during a long batch.
+   - Every new batch starts at **Keep original size** and **VMAF ≥ 90**:
+     neither a downscale nor a lowered quality floor picked for the previous
+     batch carries over. Going back and forth while setting up the same batch
+     keeps what you picked.
+   - **Resolution** limits the **short side**: 1080p means 1920×1080
+     landscape and 1080×1920 portrait. Nothing is ever downscaled without
+     asking. A red line names the files that would be, and creating the
+     batch asks for confirmation with every file's old and new size. Saving
+     a changed format, or resuming a batch nobody agreed for (an older or CLI
+     one), asks the same way, and No is the default. Review marks downscaled
+     results ↓, and Apply names the originals that would be replaced by a
+     smaller version.
+   - Videos the phone's Gallery could not play in the chosen format are held
+     back, not encoded, until you choose for each one; see
+     [Will the phone play it?](#will-the-phone-play-it). An orange line says
+     how many, with an example. **Hold back videos the phone's Gallery could
+     not play** turns this off.
 5. **Encode**: progress per file and per batch, with ETA. Two files encode
    at once by default: about 1.4-1.5x faster on a whole batch, on the CPU,
    the Intel GPU and NVENC (numbers in VIDSHRINK_NOTES.md).
@@ -634,15 +656,35 @@ on this library; see **[VIDSHRINK_NOTES.md](VIDSHRINK_NOTES.md)**.
    - **Stop**, or closing the app, keeps every finished file; only the files
      in progress start over.
    - A batch can be continued days later from the **Batches** page.
-   - If a file shrinks less than 20%, it is retried automatically with
-     stronger compression (twice at most).
+   - If a file shrinks less than **Retry if saving under** (20% by default),
+     it is retried automatically with stronger compression (twice at most).
+     The stronger encode is measured at once, and kept only if its quality
+     stays at the floor beside it, **VMAF ≥ 90** by default; otherwise the
+     first, sharper encode stays, even though it saves less. The log says so
+     as it happens, and the file's review notes list every attempt with its
+     size and score, e.g. "q28 would have saved 58% but VMAF 84.2, under 90:
+     kept the sharper q25".
+   - With **Measure quality** off, nothing could check the picture, so files
+     are never retried: the **Retry if saving under** row greys out, and a
+     file that saved little says why in its notes.
+   - Noisy footage (camcorder AVCHD, low light) can score under 90 at any
+     setting, because VMAF counts the noise an encoder smooths away as
+     damage. Its retries are then always turned down. For such a batch,
+     lower the floor (**VMAF ≥ 85**, say; CLI `--retry-vmaf 85`). **Change
+     format…** can lower it for a batch already created; it applies to the
+     files not encoded yet.
    - **Change format…** (or **Stop and change format…** while encoding) goes
      back to step 4 with the batch's settings filled in. Remaining files get
      the new settings. Files already encoded either keep their output (each
      remembers its own format, so a batch can end up part `.mp4`, part
      `.webm`) or are encoded again; you choose when saving.
 6. **Review**: original vs new, side by side.
-   - Table: size, saving, VMAF, codec.
+   - Table: size, saving, VMAF, codec. In the Codec column, ↓ marks a
+     downscaled result. ⚠ marks one some phone apps may not play, which
+     happens only with that check turned off or for results made before it.
+     The notes under the previews say why, and the summary and Apply's
+     confirmation repeat it. The notes also list any stronger-compression
+     retries, with what each saved and scored.
    - Frame previews at any position, zoomable to 100–400% on the centre to
      compare detail. **Play** opens either file in your player.
    - Decide per file, or for a selection (keys `O`/`S`/`B`/`U`):
@@ -676,21 +718,34 @@ The same batches are scriptable, and are shared with the GUI:
 ./vidshrink.py scan ~/Videos/Canon                      # what is there
 ./vidshrink.py encoders                                 # which encoders work here
 ./vidshrink.py new ~/Videos/Canon --min-size 50M --target av1 --run
+./vidshrink.py new ~/Videos/4K --max-height 1080 --yes   # short side to 1080; lists the files, asks unless --yes
+./vidshrink.py new ~/Videos/AVCHD --retry-vmaf 85       # accept retries down to VMAF 85 (default 90)
+./vidshrink.py new ~/Videos/Old --retries 0             # never retry (--no-vmaf: no retries either)
+./vidshrink.py new ~/Videos/S22 --target av1 --no-playback-check   # encode 2400×1080 as AV1 anyway
 ./vidshrink.py list
 ./vidshrink.py run <batch>                              # resume; Ctrl-C stops cleanly
 ./vidshrink.py run <batch> --parallel 1                 # one file at a time this run
 ./vidshrink.py run <batch> --threads 8                  # cap CPU use this run (default: all but 2)
+./vidshrink.py status <batch>                           # counts, held files, warnings
+./vidshrink.py choose <batch>                           # settle files held for the phone
 ./vidshrink.py review <batch>                           # o/s/b per file, p plays
 ./vidshrink.py review <batch> --all keep-smaller
 ./vidshrink.py apply <batch>                            # --delete to skip the recycle bin
 ```
+
+A downscale is listed file by file and needs a "y", or `--yes`, both in `new`
+and in `run` for a batch nobody agreed for. Without a terminal it refuses.
+`status`, `review` and `apply` name downscaled results. Files held for the
+phone are listed by `status` and settled with `choose`
+([Will the phone play it?](#will-the-phone-play-it)).
 
 A batch can only be encoded by one process at a time (a lock file holds the
 PID). The GUI and CLI refuse to touch a batch another process is encoding.
 
 **Which format?** At equal quality on this footage, AV1 came out ~30% smaller
 than H.265 and encoded faster, but needs a recent player (Android 10+, VLC,
-browsers). H.265 plays nearly everywhere. Windows' own player needs the
+browsers), and at 2400×1080 or 1080p60 some phone apps (Samsung Gallery)
+show AV1 as a black screen. H.265 plays nearly everywhere. Windows' own player needs the
 "HEVC Video Extensions" from the Store, and VLC doesn't. QuickSync H.265 is
 5–10× faster than software for 0–10% more size. VP9 came last on every count.
 
@@ -756,6 +811,49 @@ For a phone that keeps its videos, prefer **H.265**: phones decode it in
 hardware. A Galaxy A34, for example, decodes HEVC in hardware but plays AV1
 only in software (dav1d).
 
+#### Will the phone play it?
+
+Every Android decoder declares the largest picture and rate it handles. A
+phone without AV1 hardware has only Android's software AV1 decoders, and
+they declare up to 2048×1024 at 30 fps, which in practice means 1080p at
+30 fps. A 2400×1080 camera video is above that at any frame rate, and so is
+1080p at 60 fps.
+
+Above that limit, the file is still correct and nothing is lost. Google Photos
+and Samsung's video player play it. But **Samsung Gallery and Android's own
+player show a black screen**, tested on the A34.
+
+So such a video is **held back: it is not encoded in that format**. It waits
+with the status "needs your choice", and the rest of the batch encodes
+meanwhile. For each held file you pick one of:
+- **Keep the original:** it is not encoded, and nothing changes.
+- **Downscale to …:** the label shows the exact size. The long side goes to
+  2048 (2400×1080 → 2048×922), or lower if the frame rate needs it (1080p60
+  → 1280×720). Like every downscale, it is confirmed once more with the
+  sizes.
+- **Encode as H.265 instead:** for that file only, on the GPU when possible.
+  H.265 is decoded in hardware, so every app plays it.
+
+The choice dialog opens right after you create the batch. "Decide later"
+leaves a file waiting, and **Choose for held files…** on the Encode page
+reopens the dialog; it can also change an answer before the file is
+encoded. Resuming an older batch holds and asks the same way. The encoder
+itself refuses to encode a held file, so no route produces one.
+
+A phone batch is checked against that phone's own list of decoders, read
+over adb when the batch is created (`dumpsys media.player`). Any other batch
+is checked against Android's software AV1 decoder, which covers every phone
+without AV1 hardware; H.264 and H.265 are not checked then.
+
+From the CLI, `run` prints HELD for those files, and `choose` asks per file
+([o]riginal / [d]ownscale / [h].265 / [p]lay / [l]ater):
+
+```bash
+./vidshrink.py choose <batch>                 # file by file
+./vidshrink.py choose <batch> --all hevc      # the same answer for all
+./vidshrink.py run <batch>                    # then encodes what you chose
+```
+
 From a terminal, `phonesync.py` does the copy and send-back around the CLI:
 
 ```bash
@@ -805,6 +903,7 @@ Mounting the phone over MTP doesn't work well for this; see
 - `vidshrink_gui.py` — PyQt6/PySide6 wizard: select → encode (pause/resume) → review → apply
 - `vidshrink.py` — the same batches from the command line
 - `vidshrink_core.py` — probing, encoder detection, batch jobs, runner, apply logic (no GUI code)
+- `playback.py` — will a phone play it: parses the decoder list Android declares (`dumpsys media.player`) and checks a size and frame rate against it, the way apps do
 - `cpulimit.py` — the CPU budget shared by all the tools: all-but-two logical CPUs at low priority for every ffmpeg
 - `phonesync.py` — phone folder ⇄ local copy over adb (pull, push back, re-index, track local copies); used by the wizard's phone mode, or standalone
 - `gif2video.py` — GIF → video converter, local or directly on the phone over adb

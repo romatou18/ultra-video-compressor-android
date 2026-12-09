@@ -7,6 +7,9 @@ review each result before anything is replaced.
     vidshrink.py scan DIR                       what is there, by codec
     vidshrink.py new DIR --min-size 20M         create a batch (prints its id)
     vidshrink.py run JOB                        encode; Ctrl-C stops, re-run resumes
+    vidshrink.py choose JOB                     files held because the phone's Gallery
+                                                could not play them: original, downscale
+                                                or H.265, file by file
     vidshrink.py review JOB                     decide per file
     vidshrink.py apply JOB                      carry out the decisions
     vidshrink.py list | status JOB | forget JOB | encoders
@@ -111,10 +114,25 @@ def cmd_new(a):
                 "quality_value": a.crf, "speed": a.speed, "max_height": a.max_height,
                 "deinterlace": not a.no_deinterlace, "audio_kbps": a.audio_kbps,
                 "measure_vmaf": not a.no_vmaf, "min_saving": a.min_saving, "retries": a.retries,
-                "parallel": a.parallel, "cpu_threads": a.threads}
+                "retry_vmaf_floor": a.retry_vmaf, "parallel": a.parallel, "cpu_threads": a.threads,
+                "check_playback": not a.no_playback_check}
     if a.crf is not None:
         settings["quality"] = "custom"
+    s_full = dict(core.DEFAULT_SETTINGS, **settings)
+    warned = [(i, w) for i in infos if (w := core.source_warning(i, s_full, core.playback.GENERIC))]
+    if warned:
+        print(f"NOTE: {len(warned)} of these videos are too big for phones without AV1 hardware "
+              f"to play as AV1 in Samsung Gallery / Android's player, e.g. {warned[0][0]['rel']}: "
+              f"{warned[0][1]}.\n  They will be HELD, not encoded, until you choose for each "
+              "(`choose`): keep the original, downscale to fit, or H.265.\n"
+              "  (--target hevc avoids it; --no-playback-check encodes them as AV1 anyway)")
+    down = [(i["rel"], *d) for i in infos if (d := core.planned_downscale(i, s_full))]
+    if not confirm_downscale(down, a.yes):
+        raise SystemExit("no batch created")
     job = core.Job.create(a.dir, infos, settings, name=a.name, staging_root=a.staging)
+    if down:
+        job.data["downscale_ok"] = True
+        job.save()
     print(f"batch {job.id}: {len(infos)} file(s), {core.human(sum(i['size'] for i in infos))}"
           f" -> {target['label']} with {core.ENCODERS[(target['codec'], backend)]}"
           f" at {core.quality_value(settings)}")
@@ -184,20 +202,32 @@ def run_job(job, workers=None, threads=None):
         elif t == "retry":
             say(f"   {name(e)}q{e['q']} gave {core.human(e['out_size'])} of "
                 f"{core.human(e['size'])} -- under the minimum saving, retrying at "
-                f"q{e['next_q']}", True)
+                f"q{e['next_q']} (kept only at VMAF {e['floor']:g}+)", True)
+        elif t == "retry_rejected":
+            got = "VMAF unmeasured" if e["vmaf"] is None else f"VMAF {e['vmaf']:g}"
+            say(f"   {name(e)}q{e['next_q']} scored {got}, under {e['floor']:g} -- "
+                f"keeping the sharper q{e['q']}", True)
         elif t == "item_done":
             flight.pop(slot, None)
             pct = (1 - e["out_size"] / e["size"]) * 100
             q = f", VMAF {e['vmaf']}" if e.get("vmaf") is not None else ""
             say(f"   {name(e)}done: {core.human(e['size'])} -> {core.human(e['out_size'])} "
                 f"({pct:+.0f}% saved{q}, {core.hms(e['secs'])})", True)
+            if e.get("warning"):
+                say(f"   {name(e)}WARNING: may not play in some phone apps: {e['warning']}", True)
         elif t == "item_failed":
             flight.pop(slot, None)
             say(f"   {name(e)}FAILED: {e['error']}", True)
+        elif t == "item_held":
+            flight.pop(slot, None)
+            say(f"   {e['rel']}: HELD, not encoded: {e['why']}", True)
         elif t in ("stopped", "finished"):
             c = e["counts"]
             say(f"{t}: {c['done']} done, {c['failed']} failed, {c['pending']} pending,"
                 f" {c['undecided']} awaiting review", True)
+            if c["needs_choice"]:
+                say(f"{c['needs_choice']} file(s) held: too big for the phone's Gallery in this "
+                    f"format. Choose with:  {os.path.basename(sys.argv[0])} choose {job.id}", True)
 
     if job.busy_elsewhere():
         raise SystemExit(f"this batch is already running (process {job.lock_holder()})")
@@ -233,9 +263,34 @@ def run_job(job, workers=None, threads=None):
         print(f"review with:  {os.path.basename(sys.argv[0])} review {job.id}")
 
 
+def confirm_downscale(rows, yes):
+    """Never lose resolution without saying so and an explicit yes."""
+    if not rows:
+        return True
+    print(f"{len(rows)} video(s) will be DOWNSCALED to a lower resolution:")
+    for rel, b, c in rows[:20]:
+        print(f"  {rel}: {core.wh(b)} -> {core.wh(c)}")
+    if len(rows) > 20:
+        print(f"  ... and {len(rows) - 20} more")
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        print("not confirmed: run again with --yes to downscale them")
+        return False
+    return input("once an original is replaced, that resolution is gone. downscale them? "
+                 "[y/N] ").strip().lower() == "y"
+
+
 def cmd_run(a):
     need_ffmpeg()
-    run_job(core.Job.find(a.job), a.parallel or None, a.threads)
+    job = core.Job.find(a.job)
+    down = core.pending_downscales(job)
+    if down:
+        if not confirm_downscale([(it["rel"], b, c) for it, b, c in down], a.yes):
+            raise SystemExit("not started")
+        job.data["downscale_ok"] = True
+        job.save()
+    run_job(job, a.parallel or None, a.threads)
 
 
 def cmd_list(a):
@@ -262,12 +317,30 @@ def cmd_status(a):
           f" q{core.quality_value(s)} ({s['quality']}), speed {s['speed']},"
           f" {core.parallel_for(s)} file(s) at once")
     print(f"  files  : {c['total']} total, {c['done']} encoded, {c['pending']} pending, "
-          f"{c['failed']} failed, {c['applied']} applied, {c['undecided']} undecided")
+          f"{c['failed']} failed, {c['applied']} applied, {c['undecided']} undecided"
+          + (f", {c['needs_choice']} held for your choice" if c["needs_choice"] else "")
+          + (f", {c['skipped']} kept as original" if c["skipped"] else ""))
     if src:
         print(f"  so far : {core.human(src)} -> {core.human(out)} ({(1 - out / src) * 100:.0f}% smaller)")
     for it in j.items:
         if it["status"] == "failed":
             print(f"  failed : {it['rel']}: {it['error']}")
+        elif it["status"] == "needs_choice":
+            print(f"  held   : {it['rel']}: {it.get('flag')} -- `choose` to decide")
+        elif it.get("choice") and not it["applied"] and it["status"] in ("pending", "skipped"):
+            print(f"  chosen : {it['rel']}: " + {"original": "keep the original",
+                  "downscale": "downscale", "hevc": "H.265"}[it["choice"]])
+    for it in j.items:
+        d = core.output_downscale(it) if it["status"] == "done" else None
+        if d:
+            print(f"  smaller: {it['rel']}{' (applied)' if it['applied'] else ''}: DOWNSCALED "
+                  f"{core.wh(d[0])} -> {core.wh(d[1])}")
+    warned = [(it, w) for it in j.items if it["status"] == "done"
+              and (w := core.playback_warning(j, it))]
+    for it, w in warned:
+        print(f"  warning: {it['rel']}{' (applied)' if it['applied'] else ''}: {w}")
+    if warned:
+        print(f"           {core.playback.CONSEQUENCE}")
 
 
 def describe(it):
@@ -302,6 +375,12 @@ def cmd_review(a):
     keys = {"o": "keep_original", "s": "keep_smaller", "b": "keep_both"}
     for it in todo:
         print(describe(it))
+        d = core.output_downscale(it)
+        if d:
+            print(f"   DOWNSCALED: {core.wh(d[0])} -> {core.wh(d[1])}")
+        w = core.playback_warning(j, it)
+        if w:
+            print(f"   WARNING: may not play in some phone apps: {w}.\n   {core.playback.CONSEQUENCE}")
         for note in it.get("notes") or []:
             print(f"   note: {note}")
         while True:
@@ -320,6 +399,60 @@ def cmd_review(a):
     print(f"apply with:  {os.path.basename(sys.argv[0])} apply {j.id}")
 
 
+def cmd_choose(a):
+    """Files held because the phone's Gallery could not play them in the batch's
+    format: keep the original, downscale to fit, or H.265 -- file by file."""
+    j = not_busy(core.Job.find(a.job))
+    core.hold_unplayable(j)
+    held = [it for it in j.items if it["status"] == "needs_choice"
+            or (a.redo and it.get("choice") and it["status"] in ("pending", "skipped"))]
+    if not held:
+        print("no file is waiting for a choice")
+        return
+    avail = core.available_backends("hevc")
+    keys = {"o": "original", "d": "downscale", "h": "hevc"}
+    if a.all:
+        want = a.all
+        down = []
+        for it in held:
+            if want not in core.choice_options(j, it, avail):
+                raise SystemExit(f"{it['rel']}: '{want}' is not possible for this file")
+            if want == "downscale":
+                side = core.fit_side(it["info"], j.settings, core.playback_profile(j))
+                down.append((it["rel"], core.shown_size(it["info"]),
+                             core.scaled_size(it["info"], dict(j.settings, max_side=side))))
+        if not confirm_downscale(down, a.yes):
+            raise SystemExit("nothing changed")
+        for it in held:
+            core.choose(j, it, want, avail)
+        print(f"{len(held)} file(s): {want}")
+        return
+    print(core.playback.CONSEQUENCE.split(";")[0] + ".")
+    for it in held:
+        opts = core.choice_options(j, it, avail)
+        sw, sh = core.shown_size(it["info"])
+        print(f"\n{it['rel']}  ({sw}x{sh}, {round(it['info'].get('fps') or 0)} fps)\n   {it.get('flag')}")
+        menu = {k: v for k, v in keys.items() if v in opts}
+        for k, v in menu.items():
+            print(f"   [{k}] {opts[v]}")
+        while True:
+            try:
+                ans = input("   choice ([p]lay the original, [l]ater) > ").strip().lower()
+            except EOFError:
+                ans = "l"
+            if ans == "p":
+                core.open_in_player(j.src_path(it))
+                continue
+            if ans == "l":
+                break
+            if ans in menu:
+                core.choose(j, it, menu[ans], avail)
+                break
+    left = sum(1 for it in j.items if it["status"] == "needs_choice")
+    print(f"\n{left} still waiting" if left else "\nall chosen",
+          f"-- encode with:  {os.path.basename(sys.argv[0])} run {j.id}")
+
+
 def cmd_apply(a):
     j = not_busy(core.Job.find(a.job))
     actions, freed = core.plan(j)
@@ -334,6 +467,17 @@ def cmd_apply(a):
           f"{tally.get('keep_both', 0)} kept both -> frees {core.human(freed)}")
     print("replaced originals go to " + ("the recycle bin" if mode == "trash"
                                           else "PERMANENT DELETION"))
+    lost = [(it, d) for it, act in actions if act == "keep_new"
+            and (d := core.output_downscale(it))]
+    if lost:
+        print(f"WARNING: {len(lost)} original(s) will be replaced by a DOWNSCALED version:")
+        for it, d in lost:
+            print(f"  {it['rel']}: {core.wh(d[0])} -> {core.wh(d[1])}")
+    warned = [it for it, act in actions if act in ("keep_new", "keep_both")
+              and core.playback_warning(j, it)]
+    if warned:
+        print(f"WARNING: {len(warned)} of the new versions may not play in some phone apps "
+              f"(see `status`): {core.playback.CONSEQUENCE}")
     if not a.yes and input("proceed? [y/N] ").strip().lower() != "y":
         return
     done, errors, freed = core.apply_decisions(j, mode)
@@ -384,13 +528,24 @@ def main():
     s.add_argument("--quality", choices=["high", "balanced", "small"], default="balanced")
     s.add_argument("--crf", type=int, help="explicit quality number on the encoder's own scale")
     s.add_argument("--speed", choices=["fast", "balanced", "thorough"], default="balanced")
-    s.add_argument("--max-height", type=int, default=0, help="downscale taller video (0 = keep)")
+    s.add_argument("--max-height", type=int, default=0,
+                   help="downscale video whose SHORT side is above this, e.g. 1080 = 1920x1080 "
+                        "landscape, 1080x1920 portrait (0 = keep); asks to confirm")
+    s.add_argument("--yes", action="store_true", help="confirm the downscale without asking")
     s.add_argument("--no-deinterlace", action="store_true")
     s.add_argument("--audio-kbps", type=int, default=160)
     s.add_argument("--min-saving", type=float, default=20,
-                   help="re-encode with stronger compression when a file shrinks less than this %%")
+                   help="re-encode with stronger compression when a file shrinks less than "
+                        "this %%; needs VMAF (see --retry-vmaf)")
     s.add_argument("--retries", type=int, default=2, help="at most this many re-encodes per file")
+    s.add_argument("--retry-vmaf", type=float, default=core.DEFAULT_SETTINGS["retry_vmaf_floor"],
+                   help="a stronger re-encode is kept only at this VMAF or more, else the "
+                        "first, sharper encode stays (default %(default)g)")
     s.add_argument("--no-vmaf", action="store_true", help="skip the quality measurement")
+    s.add_argument("--no-playback-check", action="store_true",
+                   help="encode even videos phones declare they cannot decode in this format "
+                        "(2400x1080 AV1: fine in Google Photos, black in Samsung Gallery); "
+                        "by default they are held for `choose`")
     s.add_argument("--name")
     s.add_argument("--staging", help="where encoded files wait for review "
                                      "(default <dir>/.vidshrink/<id>)")
@@ -410,8 +565,10 @@ def main():
                           ("forget", cmd_forget, "delete a batch and its unapplied outputs")):
         s = sub.add_parser(name, help=hlp)
         s.add_argument("job", help="batch id, id prefix or name")
-        if name == "forget":
-            s.add_argument("--yes", action="store_true")
+        if name in ("forget", "run"):
+            s.add_argument("--yes", action="store_true",
+                           help="no question" if name == "forget" else
+                           "confirm a downscale the batch's settings make, without asking")
         if name == "run":
             s.add_argument("--parallel", type=int, choices=range(0, core.MAX_PARALLEL + 1),
                            default=0, metavar="N",
@@ -429,6 +586,14 @@ def main():
                    help="set every undecided file at once")
     s.add_argument("--redo", action="store_true", help="also revisit files already decided")
     s.set_defaults(fn=cmd_review)
+
+    s = sub.add_parser("choose", help="decide for files held because the phone's Gallery "
+                                      "could not play them: original / downscale / H.265")
+    s.add_argument("job")
+    s.add_argument("--all", choices=core.CHOICES, help="the same answer for every held file")
+    s.add_argument("--redo", action="store_true", help="also change earlier answers")
+    s.add_argument("--yes", action="store_true", help="confirm a downscale without asking")
+    s.set_defaults(fn=cmd_choose)
 
     s = sub.add_parser("apply", help="carry out the decisions")
     s.add_argument("job")

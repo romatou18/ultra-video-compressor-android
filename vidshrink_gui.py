@@ -22,6 +22,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vidshrink_core as core
 import phonesync as ps
+import playback
 
 try:
     from PyQt6 import QtCore, QtGui, QtWidgets
@@ -175,6 +176,107 @@ class Page(QtWidgets.QWidget):
 
 
 # ------------------------------------------------------------------ batches
+
+def confirm_downscale(parent, rows):
+    """Ask before ANY resolution is lost. rows: [(rel, (w, h) before, (w, h) after)].
+    True only on an explicit Yes; No is the default button."""
+    if not rows:
+        return True
+    lines = [f"• {rel}: {core.wh(a)} → {core.wh(b)}" for rel, a, b in rows[:12]]
+    if len(rows) > 12:
+        lines.append(f"… and {len(rows) - 12} more")
+    text = (f"{len(rows)} video(s) will be DOWNSCALED to a lower resolution:\n\n"
+            + "\n".join(lines)
+            + "\n\nOnce an original is replaced, its lost resolution cannot be recovered. "
+              "Downscale them?")
+    B = QtWidgets.QMessageBox.StandardButton
+    return QtWidgets.QMessageBox.question(parent, "Downscale videos?", text, B.Yes | B.No,
+                                          B.No) == B.Yes
+
+
+class PlaybackChoiceDialog(QtWidgets.QDialog):
+    """One choice per held file: keep the original, downscale to fit, or H.265.
+    Nothing is encoded in the batch's format for these files until chosen."""
+
+    def __init__(self, parent, job, items, available=None):
+        super().__init__(parent)
+        self.setWindowTitle("Videos the phone's Gallery cannot play")
+        self.resize(900, 420)
+        self.job, self.items, self.available = job, items, available
+        prof = core.playback_profile(job)
+        codec = playback.NAMES.get(core.TARGETS[job.settings["target"]]["codec"], "")
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(label(
+            f"These videos are too big for {prof['device']} to play as {codec} in Samsung "
+            f"Gallery and Android's own player, which show a black screen (Google Photos and "
+            f"Samsung's video player do play them). They are not encoded until you choose, "
+            f"file by file. Double-click a row to watch the original."))
+        self.table = QtWidgets.QTableWidget(len(items), 3)
+        self.table.setHorizontalHeaderLabels(["File", "Picture", "Choice"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.cellDoubleClicked.connect(
+            lambda r, c: core.open_in_player(job.src_path(self.items[r])))
+        self.combos = []
+        for r, it in enumerate(items):
+            i = it["info"]
+            sw, sh = core.shown_size(i)
+            self.table.setItem(r, 0, QtWidgets.QTableWidgetItem(it["rel"]))
+            pic = QtWidgets.QTableWidgetItem(f"{sw}×{sh}, {round(i.get('fps') or 0)} fps, "
+                                             f"{core.human(it['size'])}")
+            pic.setToolTip(it.get("flag") or "")
+            self.table.setItem(r, 1, pic)
+            cb = QtWidgets.QComboBox()
+            cb.addItem("— decide later —", None)
+            for key, text in core.choice_options(job, it, available).items():
+                cb.addItem(text, key)
+            k = cb.findData(it.get("choice"))
+            cb.setCurrentIndex(max(0, k))
+            self.table.setCellWidget(r, 2, cb)
+            self.combos.append(cb)
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(self.table, 1)
+        lay.addWidget(label("“Decide later” leaves a file waiting; the rest of the batch is "
+                            "encoded meanwhile. You can choose later from the Encode page.",
+                            muted=True))
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok
+                                        | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def answers(self):
+        return [(it, cb.currentData()) for it, cb in zip(self.items, self.combos)]
+
+    @classmethod
+    def ask(cls, parent, job, available=None):
+        """Show it for the batch's held (or not yet encoded, chosen) files; apply the
+        answers. A downscale is confirmed once more, with the sizes. Returns True
+        if anything changed."""
+        items = [it for it in job.items if not it["applied"] and (
+            it["status"] == "needs_choice" or (it.get("choice") and it["status"] in
+                                               ("pending", "skipped")))]
+        if not items:
+            return False
+        dlg = cls(parent, job, items, available)
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return False
+        answers = dlg.answers()
+        down = []
+        for it, ch in answers:
+            if ch == "downscale" and it.get("choice") != "downscale":
+                side = core.fit_side(it["info"], job.settings, core.playback_profile(job))
+                down.append((it["rel"], core.shown_size(it["info"]),
+                             core.scaled_size(it["info"], dict(job.settings, max_side=side))))
+        if not confirm_downscale(parent, down):
+            return False
+        with job.lock:
+            for it, ch in answers:
+                if ch != it.get("choice") or (ch is None and it["status"] != "needs_choice"):
+                    core.choose(job, it, ch, available)
+        return True
+
 
 class BatchesPage(Page):
     title = "Batches"
@@ -1416,6 +1518,9 @@ class FormatPage(Page):
         self.maxh = QtWidgets.QComboBox()
         for txt, v in self.MAX_H:
             self.maxh.addItem(txt, v)
+        self.maxh.setToolTip("Downscale videos whose SHORT side is above this: 1080p means "
+                             "1920×1080 landscape, 1080×1920 portrait. You are asked to "
+                             "confirm, with the list of files, before anything is downscaled.")
         form.addRow("Resolution", self.maxh)
         self.audio = QtWidgets.QSpinBox()
         self.audio.setRange(32, 512)
@@ -1426,14 +1531,39 @@ class FormatPage(Page):
         self.minsave.setRange(0, 90)
         self.minsave.setValue(20)
         self.minsave.setSuffix(" %")
-        self.minsave.setToolTip("If a file shrinks less than this, it is re-encoded with "
-                                "stronger compression (at most twice).")
-        form.addRow("Retry if saving under", self.minsave)
+        self.minsave.setToolTip(
+            "If a file shrinks less than this, it is re-encoded with stronger compression "
+            "(at most twice). The stronger encode is kept only if its quality stays at the "
+            "VMAF on the right or more; otherwise the first, sharper one stays, even though "
+            "it saves less.\n\n"
+            "Needs “Measure quality (VMAF)”: with it off, nothing could check the picture, "
+            "so files are never re-encoded.")
+        self.vfloor = QtWidgets.QSpinBox()
+        self.vfloor.setRange(50, 100)
+        self.vfloor.setValue(core.DEFAULT_SETTINGS["retry_vmaf_floor"])
+        self.vfloor.setPrefix("VMAF ≥ ")
+        self.vfloor.setToolTip(
+            "A stronger re-encode is kept only at this VMAF or more (default "
+            f"{core.DEFAULT_SETTINGS['retry_vmaf_floor']}, the floor recompress.py uses). "
+            "Below it, the first, sharper encode stays and its notes say what the stronger "
+            "one would have saved and scored.\n\n"
+            "Lower it (85, say) for noisy footage such as camcorder AVCHD or low light: VMAF "
+            "counts the noise an encoder smooths away as damage, so those clips can score "
+            "under 90 at any setting, and every retry would be turned down.")
+        self.retry_row = QtWidgets.QWidget()
+        rr = QtWidgets.QHBoxLayout(self.retry_row)
+        rr.setContentsMargins(0, 0, 0, 0)
+        rr.addWidget(self.minsave)
+        rr.addWidget(QtWidgets.QLabel("kept only at"))
+        rr.addWidget(self.vfloor)
+        rr.addStretch(1)
+        form.addRow("Retry if saving under", self.retry_row)
         self.deint = QtWidgets.QCheckBox("Deinterlace camcorder/DVD footage automatically")
         self.deint.setChecked(True)
         form.addRow("", self.deint)
         self.vmaf = QtWidgets.QCheckBox("Measure quality (VMAF) for the review")
         self.vmaf.setChecked(True)
+        self.vmaf.toggled.connect(self.retry_row.setEnabled)  # retries need VMAF to judge them
         form.addRow("", self.vmaf)
         self.parallel = QtWidgets.QComboBox()
         for txt, v in (("Automatic", 0), ("1 (one file at a time)", 1), ("2", 2)):
@@ -1455,16 +1585,38 @@ class FormatPage(Page):
             "two free so the computer stays responsive. Fewer also means less memory: "
             "encoders allocate buffers per thread.")
         form.addRow("CPU threads", self.threads)
+        self.playcheck = QtWidgets.QCheckBox("Hold back videos the phone's Gallery could not play")
+        self.playcheck.setChecked(win.settings.value("check_playback", True, bool))
+        self.playcheck.setToolTip(
+            "Videos whose result would be above what the phone's decoders declare are not "
+            "encoded until you choose, file by file: keep the original, downscale to fit, or "
+            "H.265. Such a file plays in Google Photos and Samsung's video player, but Samsung "
+            "Gallery and Android's own player show a black screen. Phone batches use that "
+            "phone's own limits; others use Android's software AV1 decoder's (up to 1080p at "
+            "30 fps), what every phone without AV1 hardware has.")
+        form.addRow("", self.playcheck)
         right.addWidget(form_box)
         self.name = QtWidgets.QLineEdit()
         self.name.setPlaceholderText("Batch name (optional)")
         right.addWidget(self.name)
         self.est = label("", muted=True)
         right.addWidget(self.est)
+        self.scale_warn = label("")
+        self.scale_warn.setStyleSheet("color: #c0392b; font-weight: bold;")
+        self.scale_warn.setVisible(False)
+        right.addWidget(self.scale_warn)
+        self.play_warn = label("")
+        self.play_warn.setStyleSheet("color: #b9770e;")
+        self.play_warn.setVisible(False)
+        right.addWidget(self.play_warn)
         right.addStretch(1)
         outer.addLayout(right, 1)
+        self.profile, self._profile_for = None, None
 
         self.targets.buttonToggled.connect(lambda *_: self.refresh_backends())
+        self.targets.buttonToggled.connect(lambda *_: self.refresh_playback())
+        self.maxh.currentIndexChanged.connect(lambda *_: self.refresh_playback())
+        self.playcheck.toggled.connect(lambda *_: self.refresh_playback())
         self.backend.currentIndexChanged.connect(lambda *_: self.refresh_q())
         self.quality.currentIndexChanged.connect(lambda *_: self.refresh_q())
 
@@ -1474,9 +1626,14 @@ class FormatPage(Page):
     # ---- "change this batch" mode
     edit_job = None
     _want = None
+    # True until the page is shown for a new batch: then Resolution and the retry
+    # floor go back to their defaults, once. Set again by new_batch(), after a
+    # batch is created and after a format edit (which loads that batch's values).
+    fresh = True
 
     def start_edit(self, job):
         self.edit_job = job
+        self.fresh = True
         self.title = "4 · Output format — change this batch"
         self.subtitle = ("New settings apply to every file not encoded yet. Files already encoded "
                          "can keep their output or be encoded again; applied files are not touched.")
@@ -1511,11 +1668,14 @@ class FormatPage(Page):
             self._select(self.maxh, st.get("max_height") or 0)
             self.audio.setValue(int(st.get("audio_kbps") or 160))
             self.minsave.setValue(int(st.get("min_saving") or 0))
+            self.vfloor.setValue(int(round(float(st.get("retry_vmaf_floor",
+                                                        core.DEFAULT_SETTINGS["retry_vmaf_floor"])))))
             self.deint.setChecked(bool(st.get("deinterlace", True)))
             if self.win.vmaf_ok:
                 self.vmaf.setChecked(bool(st.get("measure_vmaf", True)))
             self._select(self.parallel, int(st.get("parallel") or 0))
             self.threads.setValue(int(st.get("cpu_threads") or 0))
+            self.playcheck.setChecked(bool(st.get("check_playback", True)))
             self.name.setText(job.data["name"])
             c = job.counts()
             todo = [it for it in job.items if it["status"] in ("pending", "failed", "running")
@@ -1527,6 +1687,14 @@ class FormatPage(Page):
                 f"{c['applied']} already applied: not touched.")
         else:
             self._want = None
+            # Every new batch starts at full resolution, and with the default retry
+            # floor: a downscale, or a lowered quality guard, picked for the last
+            # batch must never carry over unseen. (Back and forth within the same
+            # new batch keeps what you just picked.)
+            if self.fresh:
+                self.fresh = False
+                self._select(self.maxh, 0)
+                self.vfloor.setValue(core.DEFAULT_SETTINGS["retry_vmaf_floor"])
             ch = self.win.chosen
             self.est.setText(f"{len(ch)} file(s) · {core.human(sum(i['size'] for i in ch))} · "
                              f"{core.hms(sum(i['duration'] for i in ch))} of video. "
@@ -1535,6 +1703,70 @@ class FormatPage(Page):
         self.refresh_backends()
         if self._want and self._want.get("quality") == "custom" and self._want.get("quality_value"):
             self.qvalue.setValue(int(self._want["quality_value"]))
+        self.load_profile()
+
+    # ---- will the phone play the results?
+    def load_profile(self):
+        """The decoders to check against: the batch's; for a new phone batch, that
+        phone's own (asked over adb, once per phone); else Android's generic."""
+        job, ph = self.edit_job, self.win.phone
+        if job is not None:
+            self.profile = core.playback_profile(job)
+        elif ph:
+            key = ph["serial"]
+            if self._profile_for != key:
+                self.profile, self._profile_for = playback.GENERIC, key
+                phone = ps.Phone(ph["serial"], ph["model"])
+
+                def done(prof):
+                    if self._profile_for == key and isinstance(prof, dict):
+                        self.profile = prof
+                        self.refresh_playback()
+                run_in_thread(lambda emit: phone.playback_profile(), done)
+        else:
+            self.profile, self._profile_for = playback.GENERIC, None
+        self.refresh_playback()
+
+    def todo_infos(self):
+        """[(rel, info)] this page's settings will apply to."""
+        if self.edit_job is not None:
+            return [(it["rel"], it["info"]) for it in self.edit_job.items
+                    if it["status"] in ("pending", "failed", "running", "needs_choice",
+                                        "skipped") and not it["applied"]]
+        return [(i["rel"], i) for i in self.win.chosen]
+
+    def downscales(self, s=None):
+        s = s or {"max_height": self.maxh.currentData()}
+        return [(rel, *d) for rel, i in self.todo_infos() if (d := core.planned_downscale(i, s))]
+
+    def refresh_scale(self):
+        rows = self.downscales()
+        if rows:
+            rel, a, b = rows[0]
+            self.scale_warn.setText(
+                f"↓ {len(rows)} of these videos will be DOWNSCALED — {rel}: {core.wh(a)} → "
+                f"{core.wh(b)}, for example. You will be asked to confirm.")
+        self.scale_warn.setVisible(bool(rows))
+
+    def refresh_playback(self):
+        self.refresh_scale()
+        if not self.playcheck.isChecked() or self.profile is None:
+            self.play_warn.setVisible(False)
+            return
+        s = {"target": self.target_key(), "max_height": self.maxh.currentData(),
+             "check_playback": True}
+        infos = [i for _, i in self.todo_infos()]
+        hits = [(i, w) for i in infos if (w := core.source_warning(i, s, self.profile))]
+        if hits:
+            ex_i, ex_w = hits[0]
+            codec = playback.NAMES.get(core.TARGETS[s["target"]]["codec"], "")
+            self.play_warn.setText(
+                f"⚠ {len(hits)} of these videos are too big for {self.profile['device']} to "
+                f"play as {codec} in Samsung Gallery and Android's own player (black screen) — "
+                f"{ex_w.split(' is above')[0]} ({ex_i['rel']}), for example. They will not be "
+                f"encoded as {codec}: right after you create the batch you choose, file by "
+                "file, to keep the original, downscale to fit, or use H.265.")
+        self.play_warn.setVisible(bool(hits))
 
     def refresh_backends(self):
         codec = core.TARGETS[self.target_key()]["codec"]
@@ -1587,19 +1819,34 @@ class FormatPage(Page):
              "speed": self.speed.currentData(), "max_height": self.maxh.currentData(),
              "deinterlace": self.deint.isChecked(), "audio_kbps": self.audio.value(),
              "measure_vmaf": self.vmaf.isChecked(), "min_saving": self.minsave.value(),
-             "parallel": self.parallel.currentData(), "cpu_threads": self.threads.value()}
+             "retry_vmaf_floor": self.vfloor.value(),
+             "parallel": self.parallel.currentData(), "cpu_threads": self.threads.value(),
+             "check_playback": self.playcheck.isChecked()}
         self.win.settings.setValue("cpu_threads", self.threads.value())
+        self.win.settings.setValue("check_playback", self.playcheck.isChecked())
         if self.edit_job is not None:
             return self.save_edit(s)
+        down = self.downscales(s)
+        if not confirm_downscale(self, down):
+            return
         try:
             job = core.Job.create(self.win.source, self.win.chosen, s,
                                   name=self.name.text().strip() or None)
+            if down:
+                job.data["downscale_ok"] = True      # agreed to, file by file, just now
+                job.save()
             if self.win.phone:                  # Apply sends the results back to it
                 job.data["phone"] = dict(self.win.phone)
+                if self.profile is not playback.GENERIC:   # its own decoders, read over adb
+                    job.data["playback"] = self.profile
                 job.save()
         except OSError as e:
             QtWidgets.QMessageBox.critical(self, APP_TITLE, f"Could not create the batch:\n{e}")
             return
+        self.fresh = True                       # the next batch starts from the defaults again
+        if core.hold_unplayable(job):
+            PlaybackChoiceDialog.ask(self, job, self.win.backends.get("hevc"))
+            self.win.p_encode.asked_choice.add(job.id)
         self.win.open_job(job, start=True)
 
     def save_edit(self, s):
@@ -1611,11 +1858,20 @@ class FormatPage(Page):
             redo = self.ask_redo(n_done)
             if redo is None:
                 return
+        todo = self.todo_infos() + ([(it["rel"], it["info"]) for it in job.items
+                                     if it["status"] == "done" and not it["applied"]]
+                                    if redo else [])
+        down = [(rel, *d) for rel, i in todo if (d := core.planned_downscale(i, s))]
+        if not confirm_downscale(self, down):
+            return
         try:
             job.change_settings(s, redo_done=redo)
         except core.JobBusy as e:
             QtWidgets.QMessageBox.warning(self, APP_TITLE, str(e))
             return
+        if down:
+            job.data["downscale_ok"] = True
+            job.save()
         name = self.name.text().strip()
         if name and name != old_name:            # renamed by the user; else it follows the format
             job.data["name"] = name
@@ -1691,6 +1947,13 @@ class EncodePage(Page):
         self.vmaf_live.toggled.connect(self.set_vmaf)
         row.addWidget(self.vmaf_live)
         row.addSpacing(12)
+        self.b_choose = QtWidgets.QPushButton("Choose for held files…")
+        self.b_choose.setToolTip("Files the phone's Gallery could not play in this format wait "
+                                 "for your choice: keep the original, downscale, or H.265")
+        self.b_choose.setStyleSheet("color: #b9770e; font-weight: bold;")
+        self.b_choose.clicked.connect(self.choose_held)
+        row.addWidget(self.b_choose)
+        self.asked_choice = set()           # batches whose dialog was shown this session
         self.b_change = QtWidgets.QPushButton("Change format…")
         self.b_change.setToolTip("Pick another output format or quality for the rest of this "
                                  "batch (stops encoding first if it is running)")
@@ -1732,6 +1995,12 @@ class EncodePage(Page):
         st = status or ("applied: " + it["applied"] if it["applied"] else it["status"])
         if it["status"] == "failed" and not status:
             st = "failed: " + (it.get("error") or "")
+        elif it["status"] == "needs_choice" and not status:
+            st = "needs your choice: " + (it.get("flag") or "")
+        elif it["status"] == "skipped" and not status:
+            st = "kept as original (your choice)"
+        elif it.get("choice") in ("hevc", "downscale") and it["status"] == "pending" and not status:
+            st = "pending — " + ("H.265" if it["choice"] == "hevc" else "downscale") + " (your choice)"
         cells = [st, core.human(it["size"])]
         sort = [st, it["size"]]
         if it.get("out_size"):
@@ -1819,6 +2088,12 @@ class EncodePage(Page):
             else QtWidgets.QStyle.StandardPixmap.SP_MediaPause))
         self.b_stop.setEnabled(run)
         self.b_retry.setEnabled(not run and not elsewhere and c["failed"] > 0)
+        n_choice = c["needs_choice"] + sum(1 for it in job.items if it.get("choice")
+                                           and it["status"] in ("pending", "skipped"))
+        self.b_choose.setVisible(n_choice > 0)
+        self.b_choose.setEnabled(not elsewhere)
+        self.b_choose.setText(f"Choose for {c['needs_choice']} held file(s)…" if c["needs_choice"]
+                              else "Change choices for held files…")
         left = c["pending"] + c["failed"] + c["done"]
         self.b_change.setEnabled(not elsewhere and left > 0 and not self._change_after_stop)
         self.b_change.setText("Stop and change format…" if run else "Change format…")
@@ -1829,7 +2104,11 @@ class EncodePage(Page):
             src, out = job.totals()
             saved = f" · {core.human(src)} → {core.human(out)}" if src else ""
             self.overall_lbl.setText(f"{done} of {c['total']} encoded, {c['failed']} failed, "
-                                     f"{c['pending']} to go{saved}")
+                                     f"{c['pending']} to go{saved}"
+                                     + (f" · {c['needs_choice']} waiting for your choice"
+                                        if c["needs_choice"] else "")
+                                     + (f" · {c['skipped']} kept as original" if c["skipped"]
+                                        else ""))
             if not c["pending"]:
                 self._show_slots(1)
                 self.current.setValue(0)
@@ -1837,8 +2116,36 @@ class EncodePage(Page):
                                          if c["done"] else "")
         self.win.update_nav()
 
+    def choose_held(self):
+        if self.running():
+            QtWidgets.QMessageBox.information(self, APP_TITLE, "Pause is not enough: stop the "
+                                              "batch first, then choose.")
+            return
+        if PlaybackChoiceDialog.ask(self, self.win.job, self.win.backends.get("hevc")):
+            self.enter()
+            if self.win.job.counts()["pending"]:
+                self.start()
+
     def start(self):
         job = self.win.job
+        if job.id not in self.asked_choice and not job.busy_elsewhere():
+            # Old batches, CLI ones: hold what the phone could not play, and ask once.
+            core.hold_unplayable(job)
+            self.asked_choice.add(job.id)
+            if job.counts()["needs_choice"]:
+                PlaybackChoiceDialog.ask(self, job, self.win.backends.get("hevc"))
+                self.enter()
+                if not job.counts()["pending"]:
+                    self.refresh_controls()
+                    return
+        down = core.pending_downscales(job)
+        if down:
+            if not confirm_downscale(self, [(it["rel"], a, b) for it, a, b in down]):
+                self.say("Not started: the downscale was not confirmed. Use “Change format…” "
+                         "to keep the original resolution.")
+                return
+            job.data["downscale_ok"] = True
+            job.save()
         self.win.runner = core.Runner(job)
         bridge = Bridge()
         bridge.event.connect(self.on_event)
@@ -1931,9 +2238,25 @@ class EncodePage(Page):
             self._batch_line()
             lbl.setText(f"{e['rel']} — {e['fraction'] * 100:.0f}% · "
                         f"{e.get('fps') or '?'} fps · {e['speed']:.2f}× real time")
+        elif t == "item_held":
+            if it:
+                self.update_row(it)
+            if "slot" in e:                       # held when its turn came, mid-run
+                self._flight.pop(slot, None)
+                self._finished += 1
+                self._batch_line()
+                lbl.setText(f"{e['rel']} — waiting for your choice")
+            self.say(f"   ⏸ {e['rel']}: not encoded — {e['why']}. Waiting for your choice "
+                     "(“Choose for held files…”).")
+            self.refresh_controls()
         elif t == "retry":
             self.say(f"   {e['rel']}: q{e['q']} only got it to {core.human(e['out_size'])} of "
-                     f"{core.human(e['size'])} — retrying with q{e['next_q']}")
+                     f"{core.human(e['size'])} — retrying with q{e['next_q']}, kept only if "
+                     f"VMAF stays at {e['floor']:g} or more")
+        elif t == "retry_rejected":
+            got = "VMAF unmeasured" if e["vmaf"] is None else f"VMAF {e['vmaf']:g}"
+            self.say(f"   {e['rel']}: q{e['next_q']} scored {got}, under {e['floor']:g} — "
+                     f"keeping the sharper q{e['q']}")
         elif t == "measuring":
             bar.setValue(1000)
             lbl.setText(f"{e['rel']} — measuring quality (VMAF)…")
@@ -1951,6 +2274,8 @@ class EncodePage(Page):
                 lbl.setText(f"{e['rel']} — done, {pct:.0f}% smaller")
                 self.say(f"   {e['rel']}: {core.human(e['size'])} → {core.human(e['out_size'])} "
                          f"({pct:.0f}% smaller{q})")
+                if e.get("warning"):
+                    self.say(f"   ⚠ {e['rel']}: may not play in some phone apps — {e['warning']}")
             else:
                 lbl.setText(f"{e['rel']} — failed")
                 self.say(f"   {e['rel']}: FAILED: {e['error']}")
@@ -2119,6 +2444,8 @@ class ReviewPage(Page):
     def update_row(self, it):
         r = self.rows[it["rel"]]
         o = it.get("out_info") or {}
+        warn = core.playback_warning(self.win.job, it)
+        down = core.output_downscale(it)
         pct = (1 - it["out_size"] / it["size"]) * 100 if it.get("out_size") else None
         if it["applied"]:
             decision = "✔ " + it["applied"]
@@ -2133,7 +2460,8 @@ class ReviewPage(Page):
             (core.human(it["out_size"]) if it.get("out_size") else "", it.get("out_size") or 0),
             (f"{pct:.0f}%" if pct is not None else "", pct if pct is not None else -999),
             (f"{it['vmaf']:.1f}" if it.get("vmaf") is not None else "", it.get("vmaf") or 0),
-            (f"{it['info']['vcodec']} → {o.get('vcodec', '')}", it["info"]["vcodec"]),
+            (f"{it['info']['vcodec']} → {o.get('vcodec', '')}" + (" ↓" if down else "")
+             + (" ⚠" if warn else ""), it["info"]["vcodec"]),
             (decision, decision),
         ]
         for c, (txt, sv) in enumerate(vals, start=1):
@@ -2147,6 +2475,16 @@ class ReviewPage(Page):
                 v = it["vmaf"]
                 item.setForeground(QtGui.QBrush(QtGui.QColor(
                     "#1e8449" if v >= 90 else "#b9770e" if v >= 80 else "#c0392b")))
+            if c == 5:
+                item.setData(QtGui.QBrush(QtGui.QColor("#c0392b" if down else "#b9770e"))
+                             if warn or down else None, Qt.ItemDataRole.ForegroundRole)
+                tips = ([f"DOWNSCALED from {core.wh(down[0])} to {core.wh(down[1])}"]
+                        if down else [])
+                if warn:
+                    tips.append(f"May not play in some phone apps: {warn}.\n"
+                                + playback.CONSEQUENCE)
+                if tips:
+                    item.setToolTip("\n".join(tips))
 
     def refresh_summary(self):
         job = self.win.job
@@ -2157,6 +2495,21 @@ class ReviewPage(Page):
         if src:
             txt += f" · {core.human(src)} → {core.human(out)} ({(1 - out / src) * 100:.0f}% smaller)"
         txt += f" · {c['undecided']} undecided · decisions so far free {core.human(freed)}"
+        if c["needs_choice"] or c["skipped"]:
+            txt += ("\n" + (f"{c['needs_choice']} file(s) wait for your choice on the Encode "
+                             "page (too big for the phone's Gallery in this format). "
+                             if c["needs_choice"] else "")
+                    + (f"{c['skipped']} kept as original by your choice." if c["skipped"] else ""))
+        n_down = sum(1 for it in job.items if it["status"] == "done" and not it["applied"]
+                     and core.output_downscale(it))
+        if n_down:
+            txt += (f"\n↓ {n_down} result(s) are DOWNSCALED: lower resolution than their "
+                    "original. See the Codec column.")
+        n_warn = sum(1 for it in job.items if it["status"] == "done" and not it["applied"]
+                     and core.playback_warning(job, it))
+        if n_warn:
+            txt += (f"\n⚠ {n_warn} result(s) may not play in some phone apps (Samsung Gallery "
+                    "shows a black screen); the files are fine. See the Codec column.")
         encoding = self.win.p_encode.running() or job.busy_elsewhere()
         if encoding:
             txt += "\nStill encoding — you can decide now; Apply unlocks when the batch stops."
@@ -2234,6 +2587,12 @@ class ReviewPage(Page):
         notes = list(it.get("notes") or [])
         if it.get("error"):
             notes.append(it["error"])
+        warn = core.playback_warning(job, it)
+        if warn:
+            notes.insert(0, f"⚠ May not play in some phone apps: {warn}. {playback.CONSEQUENCE}")
+        down = core.output_downscale(it)
+        if down and not any(n.startswith("DOWNSCALED") for n in notes):
+            notes.insert(0, f"DOWNSCALED from {core.wh(down[0])} to {core.wh(down[1])}")
         self.notes.setText("\n".join(notes))
         src = job.src_path(it)
         new = job.staged_path(it) if not it["applied"] else it.get("final")
@@ -2297,6 +2656,18 @@ class ReviewPage(Page):
         mode = self.mode.currentData()
         ph = job.data.get("phone")
         where = "moved to the Recycle Bin" if mode == "trash" else "PERMANENTLY DELETED"
+        n_warn = sum(1 for it, a in actions if a in ("keep_new", "keep_both")
+                     and core.playback_warning(job, it))
+        warn = (f"\n\n⚠ {n_warn} of the new versions may not play in some phone apps: "
+                "Samsung Gallery shows such files as a black screen, Google Photos and Samsung's "
+                "video player play them. The files are fine." if n_warn else "")
+        lost = [(it, d) for it, a in actions if a == "keep_new" and (d := core.output_downscale(it))]
+        if lost:
+            warn += (f"\n\n↓ {len(lost)} original(s) will be replaced by a DOWNSCALED version — "
+                     + ", ".join(f"{it['rel']} {core.wh(d[0])} → {core.wh(d[1])}"
+                                 for it, d in lost[:5])
+                     + (" …" if len(lost) > 5 else "")
+                     + ". That resolution is lost for good.")
         if ph:
             msg = (f"{tally.get('keep_new', 0)} video(s) on the phone will be replaced by the new "
                    f"version: the originals are DELETED from the phone, and their local copies "
@@ -2305,7 +2676,7 @@ class ReviewPage(Page):
                    "discarded).\n"
                    f"{tally.get('keep_both', 0)} file(s) keep both (the new version is added to "
                    "the phone beside the original).\n\n"
-                   f"Space freed on the phone: about {core.human(freed)}\n\n"
+                   f"Space freed on the phone: about {core.human(freed)}" + warn + "\n\n"
                    "Keep the phone connected until it finishes. Proceed?")
         else:
             msg = (f"{tally.get('keep_new', 0)} original(s) will be replaced by the new version "
@@ -2313,7 +2684,7 @@ class ReviewPage(Page):
                    f"{tally.get('keep_original', 0)} file(s) keep the original (new version "
                    "discarded).\n"
                    f"{tally.get('keep_both', 0)} file(s) keep both.\n\n"
-                   f"Space freed: {core.human(freed)}\n\nProceed?")
+                   f"Space freed: {core.human(freed)}" + warn + "\n\nProceed?")
         if QtWidgets.QMessageBox.question(self, "Apply decisions", msg) != \
                 QtWidgets.QMessageBox.StandardButton.Yes:
             return
@@ -2394,6 +2765,9 @@ class ReviewPage(Page):
         root = job.data["source_root"]
         rels = set()
         for it in job.items:
+            if it["status"] == "skipped":          # kept as original: same as the phone's
+                rels.add(it["rel"].replace(os.sep, "/"))
+                continue
             if not it.get("applied"):
                 continue
             rels.add(it["rel"].replace(os.sep, "/"))
@@ -2553,6 +2927,7 @@ class Window(QtWidgets.QMainWindow):
 
     def new_batch(self):
         self.job = None
+        self.p_format.fresh = True
         self.p_source.path.setText("")
         self.go(self.p_source)
 

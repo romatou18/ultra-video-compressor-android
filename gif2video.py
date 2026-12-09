@@ -10,7 +10,7 @@ Per file:
 
     find     -> a local tree (--root) or straight off the phone over adb (--adb)
     inspect  -> really a GIF? animated? any transparent pixels?
-    convert  -> ffmpeg at --fps, quality-targeted, capped at --max-bitrate
+    convert  -> ffmpeg at --fps, quality-targeted (no bitrate cap unless --max-bitrate)
     verify   -> decodes, geometry and duration match, genuinely smaller
     replace  -> the video lands beside the GIF carrying its date, THEN the GIF goes
 
@@ -69,31 +69,39 @@ CODECS = {
 DEFAULT_CODEC = "hevc"
 
 
-def codec_args(name, crf, kbps):
-    """Quality-targeted (CRF) encode with --max-bitrate as a ceiling.
+def codec_args(name, crf, kbps=0):
+    """Quality-targeted (CRF) encode; with kbps > 0 (--max-bitrate), capped.
 
     A fixed bitrate would be wrong for GIFs: most are small, flat and short, and
     an encoder told to spend 1500 kbps on them will, producing files several
-    times bigger than they need to be. CRF lets easy clips come out tiny; the cap
-    only bites on the big, busy ones.
+    times bigger than they need to be. CRF lets easy clips come out tiny and
+    gives busy ones what they need to look the same.
+
+    No cap by default: a cap only ever bites on the big, busy GIFs, and there it
+    costs sharpness. A 716x1080 noisy GIF held to 1500 kbps scored VMAF 71-79;
+    it needed about 9 Mbps for 90, and was still 15x smaller than the GIF.
     """
+    capped = kbps > 0
     rate, buf = f"{kbps}k", f"{kbps * 2}k"
     if name == "av1":
         # svt-av1 turns crf + maxrate into "capped CRF". Its default overshoot
         # let a 1500k cap land at 1789k; 10% keeps it under.
-        return ["-c:v", "libsvtav1", "-preset", "6", "-crf", str(crf),
-                "-maxrate", rate, "-svtav1-params", "tune=0:mbr-overshoot-pct=10"]
+        return (["-c:v", "libsvtav1", "-preset", "6", "-crf", str(crf)]
+                + (["-maxrate", rate] if capped else [])
+                + ["-svtav1-params", "tune=0" + (":mbr-overshoot-pct=10" if capped else "")])
     if name == "hevc":
-        return ["-c:v", "libx265", "-preset", "slow", "-crf", str(crf),
-                "-maxrate", rate, "-bufsize", buf, "-tag:v", "hvc1",
-                "-x265-params", "log-level=error"]
+        return (["-c:v", "libx265", "-preset", "slow", "-crf", str(crf)]
+                + (["-maxrate", rate, "-bufsize", buf] if capped else [])
+                + ["-tag:v", "hvc1", "-x265-params", "log-level=error"])
     if name == "h264":
-        return ["-c:v", "libx264", "-preset", "slow", "-crf", str(crf),
-                "-maxrate", rate, "-bufsize", buf, "-profile:v", "high"]
+        return (["-c:v", "libx264", "-preset", "slow", "-crf", str(crf)]
+                + (["-maxrate", rate, "-bufsize", buf] if capped else [])
+                + ["-profile:v", "high"])
     if name == "vp9":
-        # libvpx "constrained quality": with -crf set, -b:v is the ceiling.
+        # libvpx: -crf with -b:v N is "constrained quality" (N the ceiling);
+        # with -b:v 0 it is pure constant quality.
         return ["-c:v", "libvpx-vp9", "-deadline", "good", "-cpu-used", "2",
-                "-row-mt", "1", "-crf", str(crf), "-b:v", rate]
+                "-row-mt", "1", "-crf", str(crf), "-b:v", rate if capped else "0"]
     raise ValueError(name)
 
 
@@ -515,7 +523,7 @@ def process(item, args, stats, log_fh):
         new_size = os.path.getsize(out)
         pct = (1 - new_size / item.size) * 100
         kbps = new_size * 8 / gif_dur / 1000 if gif_dur else 0
-        capped = kbps >= 0.9 * args.max_bitrate / 1000
+        capped = args.max_bitrate and kbps >= 0.9 * args.max_bitrate / 1000
         detail = (f"{human(item.size)} -> {human(new_size)} (-{pct:.0f}%, {kbps:.0f} kbps"
                   + (", held down by --max-bitrate" if capped else "")
                   + f", {time.time() - t0:.1f}s)")
@@ -720,8 +728,9 @@ def main():
                         "smaller output on typical GIFs, but check your Gallery plays it. "
                         "See GIF_NOTES.md")
     g.add_argument("--fps", type=float, default=20.0, help="output frame rate")
-    g.add_argument("--max-bitrate", type=parse_rate, default="1500k",
-                   help="ceiling, not a target: simple GIFs come out far below it")
+    g.add_argument("--max-bitrate", type=parse_rate, default="0",
+                   help="optional ceiling, e.g. 3M; 0 = none, quality alone decides. A cap "
+                        "only bites on big, busy GIFs, and there it costs sharpness")
     g.add_argument("--crf", type=int,
                    help="quality, lower = better (default depends on --codec: "
                         + ", ".join(f"{k} {v[1]}" for k, v in CODECS.items()) + ")")
@@ -793,7 +802,8 @@ def main():
     print(f" Source:  {'phone: ' + ', '.join(roots) if args.adb else args.root}"
           + (f"  (+ phone at {args.sd_base})" if args.push else ""))
     print(f" Output:  {CODECS[args.codec][2]} {CODECS[args.codec][0]}, crf {args.crf}, "
-          f"{args.fps:g} fps, <= {args.max_bitrate // 1000} kbps")
+          f"{args.fps:g} fps, "
+          + (f"<= {args.max_bitrate // 1000} kbps" if args.max_bitrate else "no bitrate cap"))
     print(f" Keep if: >= {args.min_saving:.0f}% smaller; GIFs >= {human(args.min_size)};"
           f" transparency: {args.transparency}")
     print(f" Mode:    {'DRY RUN (nothing replaced)' if args.dry_run else 'REPLACE'}"

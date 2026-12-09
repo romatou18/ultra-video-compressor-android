@@ -160,9 +160,43 @@ wrecking quality. vidshrink does neither blindly:
   (AV1/VP9), never past the encoder's maximum. The steps are about one
   "preset" apart in the table above. The retries are listed in the review
   notes.
+- **A retry stands only at VMAF ≥ 90 (`retry_vmaf_floor`, since 2026-12-09).**
+  Each stronger encode is measured as soon as it is done. At or above the floor
+  it is kept (and its VMAF reused, not measured twice); below it, or if VMAF
+  cannot be measured, the encode before it is put back, and the note says
+  what the stronger one would have saved and scored. A blurry file that saves
+  25% is worse than a sharp one that saves 15%. 90 is recompress.py's floor.
+  With VMAF off there are no retries at all: nothing could check them. The
+  previous encode waits as `*.part.keep.*` beside the new one, so a crash or
+  Stop mid-retry leaves nothing behind (`recover()` clears `.part.` files).
+  Why: the phone app's AV1 encoder showed what an unchecked squeeze does (a
+  bitrate cap left one clip at VMAF 63.6), and a retry is the same squeeze,
+  chosen on size alone.
+- **The floor is absolute, so noisy footage loses its retries.** VMAF
+  ceilings on this library's camcorder clips are 89–92 even at q20 (next
+  section). A clip that scores under 90 at every setting has every retry
+  turned down, even when the stronger encode looks the same to the eye. The
+  AVCHD clip below passed at 90.1, so only just. For such a folder, lower the
+  floor: the Format page's **kept only at VMAF ≥** box beside "Retry if saving
+  under" (50–100), or `new --retry-vmaf 85`. Like Resolution, the box goes back
+  to 90 for every new batch, so a lowered quality guard never carries over
+  unseen.
 - **Nothing is replaced automatically.** A file that still came out big
   shows up in Review with its saving in red, and "Keep smaller" keeps the
   original.
+
+Retry tests, 2026-12-09, on synthetic 1280×720 8 s clips (testsrc2), HEVC,
+min_saving set high to force a retry. "Measured" counts VMAF runs per file:
+
+| case | attempts (size, VMAF) | kept | measured |
+|---|---|---|---|
+| smooth clip, floor 50 | q25 2.8 MB, q28 2.0 MB (94.5) | q28 | 1 (reused) |
+| same, floor 99.9 | q25 2.8 MB, q28 2.0 MB (94.5) | q25, VMAF 96.28 | 2 |
+| noisy clip, real floor 90 | q25 7.9 MB, q28 1.9 MB (92.15) | q28 | 1 |
+| VMAF off | q25 2.8 MB | q25, not retried, noted | 0 |
+| stronger encode fails | q25 2.8 MB, q28 failed | q25, noted | 1 |
+| Stop during the retry | q25 2.8 MB | back to pending, no files left | 0 |
+| QSV / NVENC, floor 50 | q24→q27 (97.55) / q27→q30 (95.08) | the retry | 1 |
 
 ## VMAF on this footage
 
@@ -306,7 +340,8 @@ Sizes as the tool shows them (MB = 2^20 bytes):
 
 The MTS shows why the retry exists. At q25 it came out 17.8 MB, only 11%
 smaller. One automatic retry at q28 took it to 11.3 MB (−44%) at VMAF 90.1,
-still at the clip's VMAF ceiling. 3 min 12 s for 15.7 s of 1080i with x265
+still at the clip's VMAF ceiling (and above the retry floor of 90, so it would
+still stand today). 3 min 12 s for 15.7 s of 1080i with x265
 medium, both passes included.
 
 ## Phones: adb, not MTP
@@ -405,6 +440,122 @@ Tested on the A34 with synthetic clips, one scenario per crash point:
 **Codec for a phone that keeps its videos.** The A34 lists
 `c2.mtk.hevc.decoder` (hardware) but only `c2.android.av1*` (software) for
 AV1. H.265 is the battery-friendly choice there; AV1 plays, decoded on the CPU.
+
+## Phone playback: declared decoder limits (playback.py)
+
+**The symptom.** 2400×1080 AV1 files (Galaxy S22+ camera size) showed a black
+screen on the A34 in Samsung Gallery and in Android's own player (VideoView).
+The same files play in Google Photos and in Samsung's video player, and they
+decode cleanly on the PC. The files are fine; the black screen depends on the
+app, but the Gallery is the app that matters.
+
+**The cause.** What the decoders declare, read with
+`adb shell dumpsys media.player` (the figures apps get from MediaCodecList):
+
+| decoder | hw | size | blocks (16×16) | blocks/s | in practice |
+|---|---|---|---|---|---|
+| c2.android.av1-dav1d.decoder | no | 2048×2048 | 8192 | 245,760 | 2048×1024 @ 30 |
+| c2.android.av1.decoder (libgav1) | no | 1280×1280 | 3600 | 108,000 | 1280×720 @ 30 |
+| c2.mtk.hevc.decoder | yes | 4096×4096 | 34,816 | — | up to 4096×2176 |
+| c2.mtk.avc.decoder | yes | 4096×4096 | 34,816 | — | |
+
+2400×1080 is 150×68 = 10,200 blocks, above 8192 at any frame rate. 1920×1080
+is 8160 blocks, which is 244,800 blocks/s at 30 fps: just in. At 60 fps it is
+twice the limit.
+
+dav1d's measured speed on this phone, from the same listing, is 119–263 fps at
+720p, roughly 40–90 fps at 2400×1080. So players that ignore the declared
+limit do keep up at 30 fps.
+
+Two traps in the listing:
+- **A misspelled key.** MediaTek's XML spells it `block-per-second-range`.
+  Android reads only `blocks-per-second-range`, so for the hardware decoders
+  it falls back to limits derived from the codec level. playback.py does the
+  same and ignores the misspelled key. Reading it would put warnings on 4K
+  H.265 that no app gives.
+- **A second set of limits.** The vendor `/vendor/etc/media_codecs_c2.xml`
+  re-declares `c2.android.av1.decoder` with lower limits. The swcodec APEX file
+  alone would give the wrong answer, so ask Android (dumpsys), not the XML files.
+
+**The check** is VideoCapabilities.areSizeAndRateSupported:
+- width and height within the size range;
+- block count, and block count × frame rate, within their limits;
+- the bitrate within its range.
+
+The frame rate is rounded down, as ExoPlayer does, so a phone's
+variable-rate 30.03 fps clip counts as 30. A video passes if any one
+decoder accepts it.
+
+**Policy: hold the file and ask, file by file.** The first version only warned.
+But the Gallery is the everyday app, and it shows these files black. So now
+such a file is not encoded in that format (status `needs_choice`) until the
+user picks one of:
+- **keep the original:** status `skipped`, nothing encoded;
+- **downscale to fit:** per-file `max_side`, 2048 first, then lower until the
+  declared blocks per second fit the frame rate;
+- **H.265:** a per-file override of the format and the encoder, on the GPU
+  if possible.
+
+`hold_unplayable()` runs when a batch is created, when it is resumed, and at
+the start of every Runner run. `_encode()` also checks again before
+encoding, so no route encodes a held file. A held file whose problem went away
+(the format was changed to H.265) goes back to the queue. Answers survive a
+settings change as long as the format stays the same.
+
+A batch's profile:
+- **Phone batch:** that phone's own decoder list, read over adb when the batch
+  is created and stored in the job, so later checks need no phone.
+- **Other batches:** AOSP's dav1d limits (`playback.GENERIC`), the same on
+  every phone without AV1 hardware. Only AV1 is checked, since H.264 and H.265
+  hardware limits vary too much to guess.
+
+Synthetic tests, encoded AV1 with SVT-AV1:
+
+| clip | held? | downscale offered | result of the choice |
+|---|---|---|---|
+| 2400×1080 at 30 fps | yes | 2048×922 | H.265 chosen: 2400×1080 HEVC |
+| 2400×1080 at 30 fps, rotated to portrait | yes | 922×2048 | downscale chosen: 922×2048 AV1 |
+| 1920×1080 at 60 fps | yes | 1280×720 | keep the original: skipped |
+| 1920×1080 at 30 fps | no | | AV1 1920×1080 |
+| 1280×720 at 60 fps | no | | AV1 1280×720 |
+
+The same five as H.265, or at 720p: none held.
+
+## Resolution limit: the short side (portrait bug, fixed 2026-12-09)
+
+`max_height` used to be applied as `scale=-2:<max_h>` after autorotate, on
+the condition "coded height > max_h". On portrait phone video that shrank the
+picture to a sliver.
+
+Measured on synthetic clips, on every encoder path (CPU, QSV GPU, VA-API GPU,
+NVENC, SVT-AV1):
+
+| source | setting | before | after |
+|---|---|---|---|
+| 2400×1080 stored with a 90° tag (phone camera) | 720p | 324×720 | 720×1600 |
+| 1080×2400 stored upright (screen recording) | 720p | 324×720 | 720×1600 |
+| 1080×2400 stored upright | 1080p | 486×1080 | unchanged |
+| 3840×2160 | 720p / 1080p | 1280×720 / 1920×1080 | same |
+
+The fix:
+- **The cap is on the short side,** the usual meaning of "720p". The short
+  side is min(width, height), which no rotation tag changes, so whether to
+  scale is decided correctly whatever the tag says.
+- **The CPU filter computes the size from the frame after autorotate:**
+  `scale=w='trunc(iw*F/2+0.5)*2'…`, with F = max_h/min(iw,ih), or the
+  long-side cap max_side/max(iw,ih), whichever is smaller.
+- **The GPU paths get the same size** from `scaled_size()`. A rotated source
+  that needs scaling still takes the CPU path.
+
+**Never without asking.** Every planned downscale is listed with its old and
+new size and needs an explicit yes:
+- GUI: at Create, Save (changed format) and Resume, with No as the default.
+- CLI: `new` and `run` ask, or take `--yes`, and refuse without a terminal.
+
+`downscale_ok` records the agreement in the job; a settings change clears it.
+Results that came out smaller carry a "DOWNSCALED from … to …" note. Review
+marks them ↓, and Apply names every original that would be replaced by a
+smaller version.
 
 ## NVENC (RTX A3000 Laptop, driver 620.73.04)
 

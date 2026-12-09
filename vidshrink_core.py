@@ -11,7 +11,13 @@ Lifecycle of one file in a job:
 
     pending -> running -> done      (staged output waiting for your decision)
                        -> failed    (ffmpeg error / verification failed)
+            -> needs_choice         (held: the phone's Gallery could not play it in
+                                     this format; choose() -> pending, or skipped)
+            -> skipped              (chosen: keep the original, nothing encoded)
     done + decision -> applied      (keep original | keep smaller | keep both)
+
+A file that saves less than min_saving is re-encoded with stronger compression,
+and the stronger encode stands only at VMAF >= retry_vmaf_floor (Runner._encode).
 
 A job is one JSON file, rewritten atomically after every state change, so a
 crash, a Ctrl-C or closing the window loses at most the file in progress --
@@ -74,7 +80,9 @@ def tool(name):
     return shutil.which(name) or name
 
 
-import cpulimit  # noqa: E402 -- CPU budget shared with recompress/gif2video
+import cpulimit
+import math
+import playback  # noqa: E402 -- CPU budget shared with recompress/gif2video
 
 _tls = threading.local()      # .runner is set on a Runner's worker threads
 
@@ -607,6 +615,54 @@ def quality_value(settings):
     return table[settings.get("quality") or "balanced"]
 
 
+def _even(x):
+    return max(2, math.floor(x / 2 + 0.5) * 2)     # = ffmpeg's trunc(x/2+0.5)*2
+
+
+def scaled_size(info, settings):
+    """(width, height) of the picture as shown after the Resolution limit, or None
+    when it is not downscaled.
+
+    The limit is on the SHORT side, the usual meaning of "720p": 1280x720
+    landscape, 720x1280 portrait. Limiting the height instead shrank portrait
+    phone video to a sliver: 1080x2400 at "720p" came out 324x720, and an
+    upright-stored 1080x2400 screen recording at "1080p" 486x1080 (measured).
+    The short side is the same however the file is stored, so whether to scale
+    never depends on the rotation tag."""
+    fac = _scale_factor(info, settings)
+    if fac is None:
+        return None
+    w, h = shown_size(info)
+    return _even(w * fac), _even(h * fac)
+
+
+def _scale_factor(info, settings):
+    """How much the picture shrinks, or None. max_height caps the short side (the
+    Resolution setting); max_side caps the long side (a per-file choice, to fit a
+    phone's decoder). Both are orientation-free: min/max of width and height."""
+    w, h = info.get("width") or 0, info.get("height") or 0
+    if not (w and h):
+        return None
+    caps = []
+    short_cap, long_cap = int(settings.get("max_height") or 0), int(settings.get("max_side") or 0)
+    if short_cap and min(w, h) > short_cap:
+        caps.append(short_cap / min(w, h))
+    if long_cap and max(w, h) > long_cap:
+        caps.append(long_cap / max(w, h))
+    return min(caps) if caps else None
+
+
+def _scale_expr(settings):
+    """The same factor as an ffmpeg expression on the frame as it arrives (after
+    autorotate), so no rotation tag can turn it the wrong way."""
+    terms = []
+    if int(settings.get("max_height") or 0):
+        terms.append(f"{int(settings['max_height'])}/min(iw,ih)")
+    if int(settings.get("max_side") or 0):
+        terms.append(f"{int(settings['max_side'])}/max(iw,ih)")
+    return terms[0] if len(terms) == 1 else f"min({terms[0]},{terms[1]})"
+
+
 def video_filters(info, settings, backend):
     """Filter chain: deinterlace, downscale, even dimensions, pixel format."""
     f = []
@@ -614,9 +670,9 @@ def video_filters(info, settings, backend):
         # send_frame keeps the frame count, so durations and VMAF stay aligned.
         f.append("bwdif=mode=send_frame")
     w, h = info.get("width") or 0, info.get("height") or 0
-    max_h = int(settings.get("max_height") or 0)
-    if max_h and h > max_h:
-        f.append(f"scale=-2:{max_h}:flags=lanczos")
+    if scaled_size(info, settings):
+        fac = _scale_expr(settings)
+        f.append(f"scale=w='trunc(iw*{fac}/2+0.5)*2':h='trunc(ih*{fac}/2+0.5)*2':flags=lanczos")
     elif w % 2 or h % 2:
         # 4:2:0 needs even sizes; drop the odd row/column instead of resampling.
         f.append("crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0")
@@ -668,11 +724,11 @@ def gpu_filters(info, settings, backend):
     if not (w and h) or w % 2 or h % 2:
         return None                        # the CPU path crops the odd row/column
     opts = []
-    max_h = int(settings.get("max_height") or 0)
-    if max_h and h > max_h:
+    size = scaled_size(info, settings)
+    if size:
         if orient in ("clock", "cclock"):
             return None                    # keep the CPU path's exact sizing
-        opts += [f"w={int(round(w * max_h / h / 2)) * 2}", f"h={max_h}"]
+        opts += [f"w={size[0]}", f"h={size[1]}"]
     if backend == "nvenc":
         # No CUDA filters in this ffmpeg: only a file needing none -- upright, limited
         # range, no downscale -- stays in video memory (NVDEC -> NVENC, 2.6x less CPU
@@ -1001,13 +1057,19 @@ DEFAULT_SETTINGS = {
     # A setting that shrinks a Canon MOV by 63% made a noisy AVCHD clip 17% BIGGER
     # (measured). Below this saving, re-encode with stronger compression...
     "min_saving": 20,
-    # ...at most this many more times.
+    # ...at most this many more times. A stronger encode is kept only if its VMAF
+    # stays at or above retry_vmaf_floor (recompress.py's floor); else the first,
+    # sharper one stays. With VMAF off nothing could check, so no retry at all.
     "retries": 2,
+    "retry_vmaf_floor": 90,
     # Files encoded at once; 0 = automatic (parallel_for).
     "parallel": 0,
     # Logical CPUs every encode, decode and VMAF may use, shared by the files
     # encoded at once; 0 = all but two, so the desktop keeps a free core.
     "cpu_threads": 0,
+    # Warn about results above what the phone's decoders declare (playback.py):
+    # 2400x1080 AV1 plays in Google Photos but is a black screen in Samsung Gallery.
+    "check_playback": True,
 }
 
 MAX_PARALLEL = 2
@@ -1204,7 +1266,12 @@ class Job:
 
     def item_target(self, it):
         """The output format of this item: the one it was encoded with, if it was."""
-        return it.get("target") or self.settings["target"]
+        return it.get("target") or self.item_settings(it)["target"]
+
+    def item_settings(self, it):
+        """The batch's settings with this file's own choice on top: H.265, or a
+        smaller size, for a file the phone could not play as AV1 (choose())."""
+        return dict(self.settings, **(it.get("override") or {}))
 
     def staged_path(self, it):
         if it.get("out"):
@@ -1238,9 +1305,15 @@ class Job:
             raise JobBusy("this batch is being encoded by another process; stop it first")
         old = dict(self.settings)
         redone = 0
+        same_format = settings.get("target") == old["target"]
         for it in self.items:
             if it["applied"]:
                 continue
+            if it["status"] in ("needs_choice", "skipped", "pending") and not same_format:
+                # A choice made for the old format (H.265 instead of AV1...) is moot.
+                it["status"] = "pending"
+                for k in ("choice", "override", "flag"):
+                    it.pop(k, None)
             if it["status"] == "done" and not redo_done:
                 it.setdefault("target", old["target"])
                 continue
@@ -1255,6 +1328,7 @@ class Job:
                           secs=None, vmaf=None, notes=[], decision=None, final=None,
                           attempts=[], q=None)
                 it.pop("target", None)
+        self.data.pop("downscale_ok", None)     # agreed for the old settings, not these
         self.data.setdefault("history", []).append(
             {"until": time.strftime("%Y-%m-%d %H:%M"), "settings": old})
         self.data["settings"] = dict(DEFAULT_SETTINGS, **settings)
@@ -1265,7 +1339,7 @@ class Job:
 
     def counts(self):
         c = {"pending": 0, "running": 0, "done": 0, "failed": 0, "applied": 0,
-             "undecided": 0, "total": len(self.items)}
+             "undecided": 0, "needs_choice": 0, "skipped": 0, "total": len(self.items)}
         live = self.lock_holder() is not None
         for it in self.items:
             if it["applied"]:
@@ -1283,6 +1357,8 @@ class Job:
         c = self.counts()
         if c["pending"] or c["running"]:
             return "in progress" if c["done"] or c["failed"] or c["applied"] else "not started"
+        if c["needs_choice"]:
+            return "needs your choice"
         if c["done"]:
             return "awaiting review"
         return "finished"
@@ -1305,8 +1381,9 @@ class Runner:
 
     Events passed to on_event (a dict, from a worker thread). Per-file events carry
     "slot" (0..workers-1), the worker running that file:
-      start, item_start, progress, measuring, retry, item_done, item_failed,
-      paused, resumed, stopped, finished
+      start, item_start, progress, measuring, retry, retry_rejected (the stronger
+      encode scored under retry_vmaf_floor; the one before stands), item_held,
+      item_done, item_failed, paused, resumed, stopped, finished
     """
 
     def __init__(self, job, on_event=None, workers=None, threads=None):
@@ -1432,6 +1509,8 @@ class Runner:
     def _run(self):
         job = self.job
         job.recover()
+        for it in hold_unplayable(job):
+            self.on_event({"type": "item_held", "rel": it["rel"], "why": it["flag"]})
         todo = [it for it in job.items if it["status"] == "pending" and not it["applied"]]
         self._total_dur = sum(it["info"].get("duration") or 0 for it in todo) or 1.0
         workers = max(1, min(self.workers or parallel_for(job.settings), len(todo) or 1))
@@ -1497,51 +1576,116 @@ class Runner:
             if not fresh:
                 return self._fail(it, "source no longer has a readable video stream", slot)
             self._set(it, save=False, info=fresh, size=fresh["size"], mtime=fresh["mtime"])
+        why = source_warning(it["info"], job.item_settings(it), playback_profile(job))
+        if why:                               # the phone could not play it: ask first
+            self._set(it, status="needs_choice", flag=why)
+            self.on_event({"type": "item_held", "slot": slot, "rel": it["rel"], "why": why})
+            return None
         final = job.staged_path(it)
         os.makedirs(os.path.dirname(final), exist_ok=True)
         _hide_on_windows(os.path.dirname(job.data["staging_root"]))
         stem, ext = os.path.splitext(final)
         part = f"{stem}.part{ext}"
-        info, s = it["info"], job.settings
+        info, s = it["info"], job.item_settings(it)
 
         q = quality_value(s)
         codec = TARGETS[s["target"]]["codec"]
         step = RETRY_STEP[codec]
         q_max = quality_max(codec, s["backend"])
-        floor = 1 - float(s.get("min_saving") or 0) / 100
-        tries = 1 + int(s.get("retries") or 0)
+        min_saving = float(s.get("min_saving") or 0)
+        floor = 1 - min_saving / 100
+        retries = int(s.get("retries") or 0)
+        checked = bool(s.get("measure_vmaf")) and vmaf_available()
+        vfloor = float(s.get("retry_vmaf_floor", 90) or 0)
+        keep = f"{stem}.part.keep{ext}"       # ".part." too: recover() clears it after a crash
         self._set(it, status="running", error=None, notes=[], attempts=[])
         dur = info.get("duration") or 0
         t0, p0 = time.time(), self._paused_clock()
         gpu = True
-        attempts = []
-        for attempt in range(tries):
+
+        def encode(q, retry):
+            """One encode into part. With retry, a failure is not recorded:
+            "retry" comes back, and the encode before it stands."""
+            nonlocal gpu
             cmd, notes = build_command(src, part, info, s, q, gpu=gpu)
-            ok = self._ffmpeg(cmd, it, part, dur, slot, can_retry="-hwaccel" in cmd)
-            if ok == "retry":                 # the GPU could not take this file
+            hw = "-hwaccel" in cmd
+            ok = self._ffmpeg(cmd, it, part, dur, slot, can_retry=hw or retry)
+            if ok == "retry" and hw:          # the GPU could not take this file
                 gpu = False
                 cmd, notes = build_command(src, part, info, s, q, gpu=False)
-                ok = self._ffmpeg(cmd, it, part, dur, slot)
+                ok = self._ffmpeg(cmd, it, part, dur, slot, can_retry=retry)
             notes = list(notes)
             if not gpu:
                 notes.append("the GPU could not decode this file; decoded on the CPU")
-            self._set(it, save=False, notes=notes)
-            if not ok:
-                return None                   # stopped or failed (already recorded)
-            size_now = os.path.getsize(part)
-            attempts.append([q, size_now])
-            self._set(it, save=False, attempts=list(attempts))
+            return ok, notes
+
+        def drop_keep():
+            if os.path.exists(keep):
+                os.unlink(keep)
+
+        ok, notes = encode(q, False)
+        if not ok:
+            return None                       # stopped or failed (already recorded)
+        attempts = [[q, os.path.getsize(part), None]]      # [q, size, VMAF if measured]
+        self._set(it, save=False, notes=notes, attempts=list(attempts))
+        vmaf = None                           # of the encode now in part, once measured
+        extra = []
+        # Not small enough: try stronger compression. It only stands if the
+        # picture survives it (VMAF >= vfloor); a blurry file that saves 25% is
+        # worse than a sharp one that saves 15%.
+        while attempts[-1][1] > it["size"] * floor and len(attempts) <= retries:
             next_q = min(q + step, q_max)
-            if size_now <= it["size"] * floor or attempt == tries - 1 or next_q == q:
+            if next_q == q:
+                break
+            if not checked:
+                extra.append(f"saved under the {min_saving:g}% asked; not re-encoded with "
+                             "stronger compression, as VMAF is off and nothing would check "
+                             "the picture")
                 break
             self.on_event({"type": "retry", "slot": slot, "rel": it["rel"], "q": q,
-                           "next_q": next_q, "size": it["size"], "out_size": size_now})
-            q = next_q
+                           "next_q": next_q, "size": it["size"], "out_size": attempts[-1][1],
+                           "floor": vfloor})
+            os.replace(part, keep)
+            before = (q, notes, vmaf)
+            ok, notes = encode(next_q, True)
+            if ok == "retry":                 # the stronger encode failed
+                os.replace(keep, part)
+                q, notes, vmaf = before
+                extra.append(f"the stronger re-encode (q{next_q}) failed; kept q{q}")
+                break
+            if not ok:                        # stopped
+                drop_keep()
+                return None
+            out_info = probe(part)
+            v = None
+            if out_info:
+                self.on_event({"type": "measuring", "slot": slot, "rel": it["rel"]})
+                v = measure_vmaf(src, part, info, out_info, s)
+            if self._stop.is_set():
+                drop_keep()
+                return self._requeue(it, part)
+            size_now = os.path.getsize(part)
+            attempts.append([next_q, size_now, v])
+            self._set(it, save=False, attempts=list(attempts))
+            if v is None or v < vfloor:       # too soft (or unmeasured): the sharper one stays
+                os.unlink(part)
+                os.replace(keep, part)
+                q, notes, vmaf = before
+                got = "its VMAF could not be measured" if v is None else f"VMAF {v:g}"
+                extra.append(f"q{next_q} would have saved {(1 - size_now / it['size']) * 100:.0f}% "
+                             f"but {got}, under {vfloor:g}: kept the sharper q{q}")
+                self.on_event({"type": "retry_rejected", "slot": slot, "rel": it["rel"],
+                               "q": q, "next_q": next_q, "vmaf": v, "floor": vfloor})
+                break
+            drop_keep()
+            q, vmaf = next_q, v
         if len(attempts) > 1:
-            notes.append("re-encoded with stronger compression to reach the minimum "
-                         "saving: " + ", ".join(f"q{a}={human(b)}" for a, b in attempts))
-        self._set(it, save=False, q=q, notes=notes)
-        return self._finish(it, src, part, final, info, st, t0, p0, slot)
+            extra.insert(0, f"stronger compression tried for the {min_saving:g}% minimum "
+                            f"saving, kept only at VMAF {vfloor:g}+: "
+                            + ", ".join(f"q{a}={human(b)}" + (f" (VMAF {c:g})" if c is not None else "")
+                                        for a, b, c in attempts) + f"; kept q{q}")
+        self._set(it, save=False, q=q, notes=notes + extra)
+        return self._finish(it, src, part, final, info, st, t0, p0, slot, vmaf=vmaf)
 
     def _ffmpeg(self, cmd, it, part, dur, slot, can_retry=False):
         """Run one encode. True on success; on stop/failure records it, False.
@@ -1617,8 +1761,10 @@ class Runner:
         self._set(it, status="pending")
         return False
 
-    def _finish(self, it, src, part, final, info, st, t0, p0, slot):
-        job, s = self.job, self.job.settings
+    def _finish(self, it, src, part, final, info, st, t0, p0, slot, vmaf=None):
+        """Verify, carry metadata, measure (unless vmaf is already known), publish."""
+        job = self.job
+        s = job.item_settings(it)
         dur = info.get("duration") or 0
         # ---- verify, carry metadata, measure. A stop kills these checks too: a
         # killed check is a stop, not a verdict on the file.
@@ -1639,8 +1785,7 @@ class Runner:
                 os.unlink(part)
                 return self._fail(it, "output does not decode cleanly", slot)
         notes = list(it["notes"]) + carry_metadata(src, part, info)
-        vmaf = None
-        if s.get("measure_vmaf") and vmaf_available():
+        if vmaf is None and s.get("measure_vmaf") and vmaf_available():
             self.on_event({"type": "measuring", "slot": slot, "rel": it["rel"]})
             vmaf = measure_vmaf(src, part, info, out_info, s)
             if self._stop.is_set():
@@ -1648,17 +1793,202 @@ class Runner:
         os.replace(part, final)
         os.utime(final, (st.st_atime, st.st_mtime))
         out_info = probe(final) or out_info
+        src_wh = shown_size(info)
+        if _shrunk(src_wh, (out_info["width"], out_info["height"])):
+            notes.append(f"DOWNSCALED from {wh(src_wh)} to {out_info['width']}×{out_info['height']}")
         secs = time.time() - t0 - (self._paused_clock() - p0)
-        self._set(it, status="done", target=job.settings["target"], notes=notes, vmaf=vmaf,
+        self._set(it, status="done", target=s["target"], notes=notes, vmaf=vmaf,
                   out=os.path.relpath(final, job.data["staging_root"]),
                   out_size=os.path.getsize(final), out_info=out_info, secs=round(secs, 1))
         self.on_event({"type": "item_done", "slot": slot, "rel": it["rel"], "size": it["size"],
-                       "out_size": it["out_size"], "vmaf": it["vmaf"], "secs": it["secs"]})
+                       "out_size": it["out_size"], "vmaf": it["vmaf"], "secs": it["secs"],
+                       "warning": playback_warning(job, it)})
         return None
 
     def _fail(self, it, why, slot=None):
         self._set(it, status="failed", error=why)
         self.on_event({"type": "item_failed", "slot": slot, "rel": it["rel"], "error": why})
+
+
+# =============================================================== downscaling
+
+def _shrunk(src_wh, out_wh):
+    """True when out is a real downscale of src (not the 1-pixel even-size crop)."""
+    return min(out_wh) < min(src_wh) - 2
+
+
+def planned_downscale(info, settings):
+    """((w, h) shown now, (w, h) after) if these settings would shrink the picture."""
+    size = scaled_size(info, settings)
+    return (shown_size(info), size) if size else None
+
+
+def output_downscale(it):
+    """((w, h) of the original as shown, (w, h) of the result) if the result has a
+    lower resolution than its original, else None."""
+    o = it.get("out_info")
+    if not o or not o.get("width"):
+        return None
+    src, out = shown_size(it["info"]), (o["width"], o["height"])
+    return (src, out) if _shrunk(src, out) else None
+
+
+def pending_downscales(job):
+    """[(item, before, after)] of the files still to encode that the batch's
+    settings would shrink, and that nobody has agreed to yet."""
+    if job.data.get("downscale_ok"):
+        return []
+    out = []
+    for it in job.items:
+        if it["status"] not in ("pending", "running", "failed") or it["applied"]:
+            continue
+        if it.get("choice") == "downscale":          # chosen file by file
+            continue
+        d = planned_downscale(it["info"], job.item_settings(it))
+        if d:
+            out.append((it, *d))
+    return out
+
+
+def wh(size):
+    return f"{size[0]}×{size[1]}"
+
+
+# =============================================================== phone playback
+
+def playback_profile(job):
+    """The decoders results are checked against: the phone's own, read when a
+    phone batch was created, else Android's software AV1 decoder (playback.py)."""
+    return job.data.get("playback") or playback.GENERIC
+
+
+def shown_size(info):
+    """(width, height) as the picture is shown: the rotation tag applied."""
+    w, h = info.get("width") or 0, info.get("height") or 0
+    return (h, w) if info.get("orient") in ("clock", "cclock") else (w, h)
+
+
+def expected_size(info, settings):
+    """The output's width and height: ffmpeg's autorotate turns the picture
+    upright, then video_filters() may scale it (scaled_size)."""
+    size = scaled_size(info, settings)
+    if size:
+        return size
+    w, h = shown_size(info)
+    return w - w % 2, h - h % 2
+
+
+def source_warning(info, settings, profile):
+    """Why the result of encoding this video with these settings would be above
+    what the phone declares, or None."""
+    if not settings.get("check_playback", True):
+        return None
+    w, h = expected_size(info, settings)
+    return playback.warning(profile, TARGETS[settings["target"]]["codec"], w, h,
+                            info.get("fps") or 0)
+
+
+def hevc_backend(available=None):
+    """The H.265 encoder for a file switched from AV1: a GPU one if any works."""
+    avail = available if available is not None else available_backends("hevc")
+    return next((b for b in ("qsv", "nvenc", "vaapi", "cpu") if b in avail), "cpu")
+
+
+def fit_side(info, settings, profile):
+    """The long side (2048 first, then smaller) at which the result fits what the
+    phone declares at this frame rate, or None. 2400x1080 -> 2048 (2048x922);
+    1080p60 -> 1280 (1280x720): 60 fps leaves half the blocks a second."""
+    w, h = shown_size(info)
+    for side in (2048, 1920, 1600, 1280, 1024, 854, 640):
+        if side >= max(w, h):
+            continue
+        if not source_warning(info, dict(settings, max_side=side), profile):
+            return side
+    return None
+
+
+def hold_unplayable(job):
+    """Files whose result the phone could not play in the batch's format are not
+    encoded: they wait, status "needs_choice", until the user picks one of
+    choose()'s answers. A held file whose problem went away (settings changed)
+    goes back to the queue. Returns the files newly held."""
+    prof = playback_profile(job)
+    held = []
+    for it in job.items:
+        if it["applied"] or it["status"] not in ("pending", "failed", "needs_choice"):
+            continue
+        if it["status"] == "failed" and it.get("out"):
+            continue
+        why = source_warning(it["info"], job.item_settings(it), prof)
+        if why and it["status"] != "needs_choice":
+            it.update(status="needs_choice", flag=why, error=None)
+            held.append(it)
+        elif not why and it["status"] == "needs_choice":
+            it["status"] = "pending"
+            it.pop("flag", None)
+    if held or any(it["status"] == "needs_choice" for it in job.items):
+        job.save()
+    return held
+
+
+CHOICES = ("original", "downscale", "hevc")
+
+
+def choice_options(job, it, available=None):
+    """{choice: label} offered for a held file."""
+    s, prof = job.settings, playback_profile(job)
+    out = {"original": "Keep the original (not encoded)"}
+    side = fit_side(it["info"], s, prof)
+    if side:
+        size = scaled_size(it["info"], dict(s, max_side=side))
+        out["downscale"] = (f"Downscale to {wh(size)}, "
+                            f"{playback.NAMES.get(TARGETS[s['target']]['codec'], '')}")
+    if TARGETS[s["target"]]["codec"] != "hevc" and not source_warning(
+            it["info"], dict(s, target="hevc"), prof):
+        out["hevc"] = "Encode as H.265 instead"
+    return out
+
+
+def choose(job, it, choice, available=None):
+    """Settle a held file (or change the answer before it is encoded):
+      original   not encoded; the original stays as it is ("skipped")
+      downscale  long side cut to fit_side() -- the size the label showed
+      hevc       this file in H.265, on the GPU when possible
+      None       back to waiting for a choice"""
+    if it["applied"] or it["status"] in ("running", "done"):
+        raise ValueError(f"{it['rel']} is already encoded")
+    for k in ("choice", "override"):
+        it.pop(k, None)
+    s, prof = job.settings, playback_profile(job)
+    if choice is None:
+        it["status"] = "needs_choice"
+    elif choice == "original":
+        it.update(status="skipped", choice="original")
+    elif choice == "downscale":
+        side = fit_side(it["info"], s, prof)
+        if not side:
+            raise ValueError(f"{it['rel']}: no smaller size fits")
+        it.update(status="pending", choice="downscale", override={"max_side": side})
+    elif choice == "hevc":
+        q = s.get("quality") if s.get("quality") != "custom" else "balanced"
+        it.update(status="pending", choice="hevc",
+                  override={"target": "hevc", "backend": hevc_backend(available),
+                            "quality": q or "balanced", "quality_value": None})
+    else:
+        raise ValueError(choice)
+    it["error"] = None
+    job.save()
+
+
+def playback_warning(job, it):
+    """Why this encoded result is above what the phone declares, or None. A
+    warning only: the file is correct, some apps just will not show it."""
+    o = it.get("out_info")
+    if not o or not job.settings.get("check_playback", True):
+        return None
+    return playback.warning(playback_profile(job), o.get("vcodec"), o.get("width") or 0,
+                            o.get("height") or 0, o.get("fps") or 0,
+                            o.get("vbitrate") or o.get("bitrate") or 0)
 
 
 # =============================================================== applying decisions

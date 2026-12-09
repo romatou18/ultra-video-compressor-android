@@ -157,6 +157,15 @@ class Phone:
         self.shell("content call --uri content://media --method scan_file --arg "
                    + shlex.quote(path))
 
+    def playback_profile(self):
+        """What this phone's decoders declare they play (playback.py), or None."""
+        import playback
+        try:
+            text = self.shell("dumpsys media.player", timeout=60)
+        except (PhoneError, subprocess.TimeoutExpired):
+            return None
+        return playback.profile_from_dumpsys(self.model or self.serial, text)
+
     def storages(self):
         """[(label, path)]: internal storage, then any SD card."""
         out = [("Internal storage", "/sdcard")]
